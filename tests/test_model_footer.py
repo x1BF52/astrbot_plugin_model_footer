@@ -191,6 +191,54 @@ class TestModelNameUtils(unittest.TestCase):
             "qwen2.5",
         )
 
+    def test_bracket_suffix_handling(self) -> None:
+        self.assertEqual(
+            normalize_model_name(
+                "provider/model-flash [0.08x]",
+                strip_bracket_suffix=False,
+            ),
+            "model-flash [0.08x]",
+        )
+        self.assertEqual(
+            normalize_model_name(
+                "provider/model-free [0x · 限时免费]",
+                strip_bracket_suffix=False,
+            ),
+            "model-free [0x · 限时免费]",
+        )
+        self.assertEqual(
+            normalize_model_name(
+                "provider/model-free [0x / 限时免费]",
+                strip_bracket_suffix=False,
+            ),
+            "model-free [0x / 限时免费]",
+        )
+        self.assertEqual(
+            normalize_model_name(
+                "provider/model-flash [0.08x]",
+                strip_bracket_suffix=True,
+            ),
+            "model-flash",
+        )
+        self.assertEqual(
+            normalize_model_name(
+                "provider/model-free [0x · 限时免费]",
+                strip_bracket_suffix=True,
+            ),
+            "model-free",
+        )
+        self.assertEqual(
+            normalize_model_name(
+                "model-pro [0.5x] 【限时】",
+                strip_bracket_suffix=True,
+            ),
+            "model-pro",
+        )
+        self.assertEqual(
+            normalize_model_name("[0.5x]", strip_bracket_suffix=True),
+            "[0.5x]",
+        )
+
     def test_empty_and_slash_only(self) -> None:
         self.assertEqual(normalize_model_name(""), "")
         self.assertEqual(normalize_model_name("   "), "")
@@ -251,6 +299,24 @@ class TestModelNameUtils(unittest.TestCase):
                 {"thinking": {"level": "LOW"}}
             ),
             "low",
+        )
+        self.assertEqual(
+            extract_reasoning_effort_from_provider_config(
+                {"gm_thinking_config": {"budget": None, "level": "HIGH"}}
+            ),
+            "high",
+        )
+        self.assertEqual(
+            extract_reasoning_effort_from_provider_config(
+                {"gm_thinking_config": {"budget": None, "level": "AUTO"}}
+            ),
+            "",
+        )
+        self.assertEqual(
+            extract_reasoning_effort_from_provider_config(
+                {"anth_thinking_config": {"type": "enabled", "budget": 0, "effort": "medium"}}
+            ),
+            "medium",
         )
 
     def test_render_footer_newline_and_effort(self) -> None:

@@ -36,7 +36,8 @@
 ## 关于推理强度（reasoning effort）获取的说明
 
 - **优先读取云端响应元数据**：若上游接口在响应体中返回了 `reasoning.effort`（如 OpenAI Responses API 或显式透传该字段的网关），插件会优先显示响应中的值。
-- **回退读取本地提供商配置**：绝大多数常规接口（如 OpenAI Chat Completions、Anthropic Messages、Gemini 标准接口等）**不会**在响应中回传实际生效的推理强度。此时插件会回退读取 AstrBot 本地提供商配置中的 `custom_extra_body` / `model_config` / `thinking.level` 等字段。
+- **回退读取本地提供商配置**：绝大多数常规接口（如 OpenAI Chat Completions、Anthropic Messages、Gemini 标准接口等）**不会**在响应中回传实际生效的推理强度。此时插件会回退读取 AstrBot 本地提供商配置中的 `custom_extra_body`、`model_config`、`gm_thinking_config`（Gemini）、`anth_thinking_config`（Anthropic）等字段。
+- **回复没有显示推理强度意味着什么**：意味着上游响应未返回 `reasoning.effort`，**且** AstrBot 本地该提供商配置中未显式写入推理强度（或值为 `AUTO` / 空）。此时并非模型没有思考，而是请求未显式指定档位、由服务端按模型默认策略处理。
 - **关于云端路由/降级**：如果上游中转或服务端在云端将请求中的高强度（例如 `xhigh`）静默路由或降级为其他档位（例如 `high`），且响应体未回传实际生效的 `reasoning.effort`，客户端本地**无法感知**云端降级结果，此时显示的仅为本地请求配置的强度。
 
 ## 安装方式
@@ -68,6 +69,7 @@ git clone https://github.com/x1BF52/astrbot_plugin_model_footer.git
 | `enabled` | `bool` | `true` | 是否启用回复尾部模型名称显示 |
 | `strip_source_prefix` | `bool` | `true` | 仅显示模型名，去除 `/` 分隔的来源前缀（如 `provider/vendor/model-name` → `model-name`） |
 | `strip_tag_suffix` | `bool` | `false` | 是否去除 `:` 后的标签后缀（如 `model:tag` → `model`） |
+| `strip_bracket_suffix` | `bool` | `false` | 是否去除末尾 `[...]` 或 `【...】` 倍率/备注后缀（默认关闭，开启后如 `model-name [0.5x]` → `model-name`） |
 | `show_reasoning_effort` | `bool` | `true` | 是否显示推理强度（有值时自动以 `·推理强度` 附加，无值时自动省略） |
 | `blank_line_before_footer` | `bool` | `true` | 模型信息行前空一行；关闭则仅单换行 |
 | `footer_template` | `string` | `模型: {model}` | 尾部显示模板，支持 `{model}`、`{raw_model}`、`{reasoning_effort}` |
@@ -82,6 +84,7 @@ git clone https://github.com/x1BF52/astrbot_plugin_model_footer.git
 | `/modelfooter on` | 管理员 | 开启回复尾部模型名称显示 |
 | `/modelfooter off` | 管理员 | 关闭回复尾部模型名称显示 |
 | `/modelfooter strip on\|off` | 管理员 | 开启/关闭去除来源前缀 |
+| `/modelfooter bracket on\|off` | 管理员 | 开启/关闭去除方括号倍率/备注后缀 |
 | `/modelfooter effort on\|off` | 管理员 | 开启/关闭推理强度显示 |
 
 ## 注意事项

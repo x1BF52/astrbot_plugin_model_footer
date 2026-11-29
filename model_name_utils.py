@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
+
+_TRAILING_BRACKET_RE = re.compile(r"(?:\s*(?:\[[^\]]*\]|【[^】]*】))+\s*$")
 
 
 def _clean_non_empty_str(value: Any) -> str:
@@ -87,15 +90,44 @@ def _extract_effort_from_mapping(data: Any) -> str:
         if effort:
             return effort
 
-    thinking = data.get("thinking")
-    if isinstance(thinking, Mapping):
-        effort = _normalize_effort_value(
-            thinking.get("level") or thinking.get("effort")
-        )
-        if effort:
-            return effort
+    for key in ("thinking", "gm_thinking_config", "anth_thinking_config"):
+        thinking = data.get(key)
+        if isinstance(thinking, Mapping):
+            effort = _normalize_effort_value(
+                thinking.get("level") or thinking.get("effort")
+            )
+            if effort:
+                return effort
 
     return ""
+
+
+def _split_top_level_slashes(text: str) -> list[str]:
+    """Split on '/' outside [...] or 【...】 blocks so slashes inside remarks stay intact."""
+    parts: list[str] = []
+    buf: list[str] = []
+    bracket_depth = 0
+
+    for ch in text:
+        if ch in "[【":
+            bracket_depth += 1
+            buf.append(ch)
+        elif ch in "]】":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+            buf.append(ch)
+        elif ch == "/" and bracket_depth == 0:
+            segment = "".join(buf).strip()
+            if segment:
+                parts.append(segment)
+            buf = []
+        else:
+            buf.append(ch)
+
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
 
 def extract_reasoning_effort_from_provider_config(provider_config: Any) -> str:
@@ -121,6 +153,7 @@ def normalize_model_name(
     *,
     strip_source_prefix: bool = True,
     strip_tag_suffix: bool = False,
+    strip_bracket_suffix: bool = False,
 ) -> str:
     """Normalize a raw model identifier for display.
 
@@ -133,6 +166,8 @@ def normalize_model_name(
           -> ``"qwen2.5:14b"``
         - ``"ollama/qwen2.5:14b"`` with ``strip_source_prefix=True, strip_tag_suffix=True``
           -> ``"qwen2.5"``
+        - ``"provider/model-name [0.5x]"`` with ``strip_bracket_suffix=True``
+          -> ``"model-name"``
     """
     name = _clean_non_empty_str(raw_model)
     if not name:
@@ -140,10 +175,15 @@ def normalize_model_name(
 
     if strip_source_prefix:
         normalized_path = name.replace("\\", "/")
-        parts = [part.strip() for part in normalized_path.split("/") if part.strip()]
+        parts = _split_top_level_slashes(normalized_path)
         if not parts:
             return ""
         name = parts[-1]
+
+    if strip_bracket_suffix:
+        cleaned = _TRAILING_BRACKET_RE.sub("", name).strip()
+        if cleaned:
+            name = cleaned
 
     if strip_tag_suffix and ":" in name:
         base_name = name.split(":", 1)[0].strip()

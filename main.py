@@ -28,7 +28,7 @@ _EXTRA_APPENDED = "_model_footer_appended"
     PLUGIN_NAME,
     "0x1BF52",
     "在 LLM 回复结束时自动换行附加模型名称，支持去除来源前缀与可选显示推理强度。",
-    "v1.1.0",
+    "v1.2.0",
     "https://github.com/x1BF52/astrbot_plugin_model_footer",
 )
 class ModelFooterPlugin(Star):
@@ -183,6 +183,7 @@ class ModelFooterPlugin(Star):
             raw_model,
             strip_source_prefix=self._cfg_bool("strip_source_prefix", True),
             strip_tag_suffix=self._cfg_bool("strip_tag_suffix", False),
+            strip_bracket_suffix=self._cfg_bool("strip_bracket_suffix", False),
         )
         if not display_model:
             return
@@ -222,6 +223,7 @@ class ModelFooterPlugin(Star):
         enabled = self._cfg_bool("enabled", True)
         strip_prefix = self._cfg_bool("strip_source_prefix", True)
         strip_tag = self._cfg_bool("strip_tag_suffix", False)
+        strip_bracket = self._cfg_bool("strip_bracket_suffix", False)
         show_effort = self._cfg_bool("show_reasoning_effort", True)
         blank_line = self._cfg_bool("blank_line_before_footer", True)
         source = self._cfg_str("model_source", "auto")
@@ -234,6 +236,7 @@ class ModelFooterPlugin(Star):
                 raw_model,
                 strip_source_prefix=strip_prefix,
                 strip_tag_suffix=strip_tag,
+                strip_bracket_suffix=strip_bracket,
             )
             if raw_model
             else ""
@@ -257,6 +260,7 @@ class ModelFooterPlugin(Star):
             f"- 启用状态：{'开启' if enabled else '关闭'}",
             f"- 去除来源前缀：{'开启' if strip_prefix else '关闭'}",
             f"- 去除冒号标签：{'开启' if strip_tag else '关闭'}",
+            f"- 去除方括号后缀：{'开启' if strip_bracket else '关闭'}",
             f"- 显示推理强度：{'开启' if show_effort else '关闭'}",
             f"- 尾部前空一行：{'开启' if blank_line else '关闭'}",
             f"- 模型来源策略：{source}",
@@ -315,3 +319,19 @@ class ModelFooterPlugin(Star):
             yield event.plain_result("已关闭推理强度显示。")
         else:
             yield event.plain_result("用法：/modelfooter effort on 或 /modelfooter effort off")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @modelfooter.command("bracket")
+    async def cmd_bracket(self, event: AstrMessageEvent, mode: str = ""):
+        """设置是否去除方括号倍率/备注后缀：/modelfooter bracket on|off"""
+        normalized = mode.strip().lower()
+        if normalized in {"on", "true", "1"}:
+            self.config["strip_bracket_suffix"] = True
+            self._save_config_if_supported()
+            yield event.plain_result("已开启去除方括号倍率/备注后缀。")
+        elif normalized in {"off", "false", "0"}:
+            self.config["strip_bracket_suffix"] = False
+            self._save_config_if_supported()
+            yield event.plain_result("已关闭去除方括号倍率/备注后缀（保留原标注）。")
+        else:
+            yield event.plain_result("用法：/modelfooter bracket on 或 /modelfooter bracket off")

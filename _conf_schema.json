@@ -16,6 +16,12 @@
     "default": false,
     "hint": "关闭时保留如 model:tag 中的标签；开启后会去除冒号及之后内容"
   },
+  "strip_bracket_suffix": {
+    "type": "bool",
+    "description": "去除方括号倍率/备注后缀",
+    "default": false,
+    "hint": "默认关闭（保留模型名中的倍率或备注标注）；开启后会自动去除末尾的 [...] 或 【...】 内容，例如 model-name [0.5x] 仅显示 model-name"
+  },
   "show_reasoning_effort": {
     "type": "bool",
     "description": "显示推理强度（reasoning effort）",
