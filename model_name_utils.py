@@ -4,6 +4,8 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+# Matches one or more trailing [...] / 【...】 remark blocks at the end of a
+# model name, e.g. "model [0.5x] 【限时】".
 _TRAILING_BRACKET_RE = re.compile(r"(?:\s*(?:\[[^\]]*\]|【[^】]*】))+\s*$")
 
 
@@ -29,9 +31,13 @@ def _normalize_effort_value(value: Any) -> str:
 def _get_field(obj: Any, key: str) -> Any:
     if obj is None:
         return None
-    if isinstance(obj, Mapping):
-        return obj.get(key)
-    return getattr(obj, key, None)
+    try:
+        if isinstance(obj, Mapping):
+            return obj.get(key)
+        return getattr(obj, key, None)
+    except Exception:
+        # Some provider SDK objects implement __getattr__ with side effects.
+        return None
 
 
 def extract_model_from_raw_completion(raw_completion: Any) -> str:
@@ -92,14 +98,50 @@ def _extract_effort_from_mapping(data: Any) -> str:
 
     for key in ("thinking", "gm_thinking_config", "anth_thinking_config"):
         thinking = data.get(key)
-        if isinstance(thinking, Mapping):
-            effort = _normalize_effort_value(
-                thinking.get("level") or thinking.get("effort")
-            )
+        if not isinstance(thinking, Mapping):
+            continue
+        # Check each field separately: ``level`` may be AUTO while ``effort``
+        # still carries a real value (e.g. Anthropic thinking config).
+        for field in ("level", "effort"):
+            effort = _normalize_effort_value(thinking.get(field))
             if effort:
                 return effort
 
     return ""
+
+
+def extract_reasoning_effort_from_provider_config(provider_config: Any) -> str:
+    """Extract configured reasoning effort from an AstrBot provider config dict.
+
+    Checks ``custom_extra_body``, ``model_config``, and top-level provider
+    config keys (including OpenAI ``reasoning_effort`` / ``reasoning.effort``,
+    Gemini ``gm_thinking_config.level`` and Anthropic
+    ``anth_thinking_config.effort``).
+    """
+    if not isinstance(provider_config, Mapping):
+        return ""
+
+    for subkey in ("custom_extra_body", "model_config"):
+        effort = _extract_effort_from_mapping(provider_config.get(subkey))
+        if effort:
+            return effort
+
+    return _extract_effort_from_mapping(provider_config)
+
+
+def _scan_top_level(text: str, separator: str) -> int:
+    """Return the index of the last ``separator`` outside [...] / 【...】 blocks."""
+    depth = 0
+    last = -1
+    for i, ch in enumerate(text):
+        if ch in "[【":
+            depth += 1
+        elif ch in "]】":
+            if depth > 0:
+                depth -= 1
+        elif ch == separator and depth == 0:
+            last = i
+    return last
 
 
 def _split_top_level_slashes(text: str) -> list[str]:
@@ -130,22 +172,18 @@ def _split_top_level_slashes(text: str) -> list[str]:
     return parts
 
 
-def extract_reasoning_effort_from_provider_config(provider_config: Any) -> str:
-    """Extract configured reasoning effort from an AstrBot provider config dict.
+def extract_trailing_bracket_suffix(text: str) -> str:
+    """Return trailing ``[...]`` / ``【...】`` remarks from a model name.
 
-    Checks ``custom_extra_body``, ``model_config``, and top-level provider
-    config keys (including OpenAI ``reasoning_effort`` / ``reasoning.effort``
-    and Gemini ``thinking.level``).
+    Example: ``"model-name [0.5x] 【限时】"`` -> ``"[0.5x] 【限时】"``.
     """
-    if not isinstance(provider_config, Mapping):
+    name = _clean_non_empty_str(text)
+    if not name:
         return ""
-
-    for subkey in ("custom_extra_body", "model_config"):
-        effort = _extract_effort_from_mapping(provider_config.get(subkey))
-        if effort:
-            return effort
-
-    return _extract_effort_from_mapping(provider_config)
+    match = _TRAILING_BRACKET_RE.search(name)
+    if not match:
+        return ""
+    return match.group(0).strip()
 
 
 def normalize_model_name(
@@ -185,10 +223,14 @@ def normalize_model_name(
         if cleaned:
             name = cleaned
 
-    if strip_tag_suffix and ":" in name:
-        base_name = name.split(":", 1)[0].strip()
-        if base_name:
-            name = base_name
+    if strip_tag_suffix:
+        # Only cut at a colon outside bracket remarks, otherwise a colon inside
+        # "[note: x]" would truncate the remark itself.
+        idx = _scan_top_level(name, ":")
+        if idx > 0:
+            base_name = name[:idx].strip()
+            if base_name:
+                name = base_name
 
     return name
 
@@ -199,23 +241,23 @@ def render_footer(
     model: str,
     raw_model: str,
     reasoning_effort: str = "",
-    show_reasoning_effort: bool = True,
     blank_line_before_footer: bool = True,
 ) -> str:
-    """Render the footer line safely with guaranteed newline separation.
+    """Render the footer line with guaranteed, configurable newline separation.
 
-    If ``show_reasoning_effort`` is True and ``reasoning_effort`` is non-empty:
-    - When ``{reasoning_effort}`` is present in ``template``, it is substituted directly.
-    - Otherwise, ``·{reasoning_effort}`` is appended automatically.
+    ``reasoning_effort`` is already gated by the caller: pass an empty string
+    when effort display is disabled. When the template does not contain
+    ``{reasoning_effort}`` and a non-empty effort is given, ``·{effort}`` is
+    appended automatically.
 
-    Unless ``template`` already begins with a newline, leading newline(s) are
-    prepended so the model line never sticks to the body text.
+    Leading newlines in the template are normalized so the
+    ``blank_line_before_footer`` switch is always respected.
     """
     if not template:
         return ""
 
     resolved = template.replace("\\n", "\n")
-    effort_text = reasoning_effort if show_reasoning_effort else ""
+    effort_text = reasoning_effort.strip()
     has_effort_placeholder = "{reasoning_effort}" in resolved
 
     rendered = (
@@ -227,11 +269,9 @@ def render_footer(
     if effort_text and not has_effort_placeholder:
         rendered = f"{rendered}·{effort_text}"
 
-    if not rendered.strip():
+    body = rendered.lstrip("\n")
+    if not body.strip():
         return ""
 
-    if not rendered.startswith("\n"):
-        prefix = "\n\n" if blank_line_before_footer else "\n"
-        rendered = f"{prefix}{rendered}"
-
-    return rendered
+    prefix = "\n\n" if blank_line_before_footer else "\n"
+    return f"{prefix}{body}"

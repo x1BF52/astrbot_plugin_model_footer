@@ -5,6 +5,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR.parent) not in sys.path:
@@ -14,16 +15,14 @@ from astrbot_plugin_model_footer.model_name_utils import (
     extract_model_from_raw_completion,
     extract_reasoning_effort_from_provider_config,
     extract_reasoning_effort_from_raw_completion,
+    extract_trailing_bracket_suffix,
     normalize_model_name,
     render_footer,
 )
 
 
-def _install_fake_astrbot() -> None:
-    """Install minimal AstrBot API stubs so main.py can be unit-tested standalone."""
-    if "astrbot.api" in sys.modules:
-        return
-
+def _build_fake_astrbot_modules() -> dict:
+    """Build minimal AstrBot API stubs without touching the real runtime."""
     astrbot_mod = types.ModuleType("astrbot")
     api_mod = types.ModuleType("astrbot.api")
     event_mod = types.ModuleType("astrbot.api.event")
@@ -50,9 +49,15 @@ def _install_fake_astrbot() -> None:
             self.text = text
 
     class FakeResult:
-        def __init__(self, chain: list, llm_result: bool = True):
+        def __init__(
+            self,
+            chain: list,
+            llm_result: bool = True,
+            result_content_type=None,
+        ):
             self.chain = chain
             self._llm_result = llm_result
+            self.result_content_type = result_content_type
 
         def is_llm_result(self) -> bool:
             return self._llm_result
@@ -76,8 +81,7 @@ def _install_fake_astrbot() -> None:
             return FakeResult([Plain(text)], llm_result=False)
 
     class _CommandGroup:
-        def __init__(self, fn):
-            self.fn = fn
+        """Mimics AstrBot's RegisteringCommandable returned by command_group."""
 
         def command(self, *_args, **_kwargs):
             def _dec(f):
@@ -99,7 +103,7 @@ def _install_fake_astrbot() -> None:
             return lambda f: f
 
         def command_group(self, *_args, **_kwargs):
-            return lambda f: _CommandGroup(f)
+            return lambda f: _CommandGroup()
 
         def permission_type(self, *_args, **_kwargs):
             return lambda f: f
@@ -137,12 +141,28 @@ def _install_fake_astrbot() -> None:
     star_mod.Star = Star
     star_mod.register = register
 
-    sys.modules["astrbot"] = astrbot_mod
-    sys.modules["astrbot.api"] = api_mod
-    sys.modules["astrbot.api.event"] = event_mod
-    sys.modules["astrbot.api.message_components"] = comp_mod
-    sys.modules["astrbot.api.provider"] = provider_mod
-    sys.modules["astrbot.api.star"] = star_mod
+    return {
+        "astrbot": astrbot_mod,
+        "astrbot.api": api_mod,
+        "astrbot.api.event": event_mod,
+        "astrbot.api.message_components": comp_mod,
+        "astrbot.api.provider": provider_mod,
+        "astrbot.api.star": star_mod,
+    }
+
+
+class PluginTestCase(unittest.TestCase):
+    """Isolate plugin imports behind fresh AstrBot stubs for every test."""
+
+    def setUp(self) -> None:
+        self._patcher = patch.dict(sys.modules, _build_fake_astrbot_modules())
+        self._patcher.start()
+        # Force main.py to re-import against the current stub set.
+        sys.modules.pop("astrbot_plugin_model_footer.main", None)
+
+    def tearDown(self) -> None:
+        self._patcher.stop()
+        sys.modules.pop("astrbot_plugin_model_footer.main", None)
 
 
 class TestModelNameUtils(unittest.TestCase):
@@ -167,10 +187,7 @@ class TestModelNameUtils(unittest.TestCase):
             normalize_model_name("provider\\vendor\\model-name"),
             "model-name",
         )
-        self.assertEqual(
-            normalize_model_name("gpt-4o"),
-            "gpt-4o",
-        )
+        self.assertEqual(normalize_model_name("gpt-4o"), "gpt-4o")
 
     def test_keep_full_name_when_strip_disabled(self) -> None:
         self.assertEqual(
@@ -189,6 +206,15 @@ class TestModelNameUtils(unittest.TestCase):
         self.assertEqual(
             normalize_model_name("ollama/qwen2.5:14b", strip_tag_suffix=True),
             "qwen2.5",
+        )
+
+    def test_tag_suffix_ignores_colon_inside_brackets(self) -> None:
+        self.assertEqual(
+            normalize_model_name(
+                "model [note: x]:14b",
+                strip_tag_suffix=True,
+            ),
+            "model [note: x]",
         )
 
     def test_bracket_suffix_handling(self) -> None:
@@ -228,16 +254,25 @@ class TestModelNameUtils(unittest.TestCase):
             "model-free",
         )
         self.assertEqual(
-            normalize_model_name(
-                "model-pro [0.5x] 【限时】",
-                strip_bracket_suffix=True,
-            ),
+            normalize_model_name("model-pro [0.5x] 【限时】", strip_bracket_suffix=True),
             "model-pro",
         )
         self.assertEqual(
             normalize_model_name("[0.5x]", strip_bracket_suffix=True),
             "[0.5x]",
         )
+
+    def test_extract_trailing_bracket_suffix(self) -> None:
+        self.assertEqual(
+            extract_trailing_bracket_suffix("model-flash [0.08x]"),
+            "[0.08x]",
+        )
+        self.assertEqual(
+            extract_trailing_bracket_suffix("model-pro [0.5x] 【限时】"),
+            "[0.5x] 【限时】",
+        )
+        self.assertEqual(extract_trailing_bracket_suffix("model-pro"), "")
+        self.assertEqual(extract_trailing_bracket_suffix(""), "")
 
     def test_empty_and_slash_only(self) -> None:
         self.assertEqual(normalize_model_name(""), "")
@@ -257,19 +292,16 @@ class TestModelNameUtils(unittest.TestCase):
             extract_model_from_raw_completion(google_obj),
             "models/gemini-2.5-pro",
         )
-        self.assertEqual(
-            extract_model_from_raw_completion(dict_obj),
-            "openai/gpt-4o",
-        )
+        self.assertEqual(extract_model_from_raw_completion(dict_obj), "openai/gpt-4o")
         self.assertEqual(extract_model_from_raw_completion(None), "")
+        self.assertEqual(extract_model_from_raw_completion("not-an-object"), "")
 
     def test_extract_reasoning_effort(self) -> None:
         responses_obj = types.SimpleNamespace(
             reasoning=types.SimpleNamespace(effort="HIGH")
         )
         self.assertEqual(
-            extract_reasoning_effort_from_raw_completion(responses_obj),
-            "high",
+            extract_reasoning_effort_from_raw_completion(responses_obj), "high"
         )
         self.assertEqual(
             extract_reasoning_effort_from_raw_completion(
@@ -278,7 +310,9 @@ class TestModelNameUtils(unittest.TestCase):
             "xhigh",
         )
         self.assertEqual(
-            extract_reasoning_effort_from_raw_completion({"reasoning": {"effort": "auto"}}),
+            extract_reasoning_effort_from_raw_completion(
+                {"reasoning": {"effort": "auto"}}
+            ),
             "",
         )
 
@@ -314,65 +348,110 @@ class TestModelNameUtils(unittest.TestCase):
         )
         self.assertEqual(
             extract_reasoning_effort_from_provider_config(
-                {"anth_thinking_config": {"type": "enabled", "budget": 0, "effort": "medium"}}
+                {
+                    "anth_thinking_config": {
+                        "type": "enabled",
+                        "budget": 0,
+                        "effort": "medium",
+                    }
+                }
             ),
             "medium",
+        )
+
+    def test_effort_auto_level_does_not_hide_effort_field(self) -> None:
+        self.assertEqual(
+            extract_reasoning_effort_from_provider_config(
+                {"gm_thinking_config": {"level": "AUTO", "effort": "high"}}
+            ),
+            "high",
         )
 
     def test_render_footer_newline_and_effort(self) -> None:
         self.assertEqual(
             render_footer(
                 "模型: {model}",
-                model="gpt-5",
-                raw_model="openai/gpt-5",
+                model="model-name",
+                raw_model="provider/model-name",
                 reasoning_effort="high",
-                show_reasoning_effort=True,
                 blank_line_before_footer=True,
             ),
-            "\n\n模型: gpt-5·high",
+            "\n\n模型: model-name·high",
         )
         self.assertEqual(
             render_footer(
                 "模型: {model}",
-                model="gpt-4o",
-                raw_model="openai/gpt-4o",
+                model="model-name",
+                raw_model="provider/model-name",
                 reasoning_effort="",
-                show_reasoning_effort=True,
                 blank_line_before_footer=False,
             ),
-            "\n模型: gpt-4o",
+            "\n模型: model-name",
         )
         self.assertEqual(
             render_footer(
                 "模型: {model} ({reasoning_effort})",
-                model="gpt-5",
-                raw_model="openai/gpt-5",
+                model="model-name",
+                raw_model="provider/model-name",
                 reasoning_effort="medium",
-                show_reasoning_effort=True,
                 blank_line_before_footer=True,
             ),
-            "\n\n模型: gpt-5 (medium)",
+            "\n\n模型: model-name (medium)",
+        )
+
+    def test_render_footer_normalizes_template_leading_newlines(self) -> None:
+        self.assertEqual(
+            render_footer(
+                "\n模型: {model}",
+                model="model-name",
+                raw_model="provider/model-name",
+                reasoning_effort="high",
+                blank_line_before_footer=True,
+            ),
+            "\n\n模型: model-name·high",
+        )
+        self.assertEqual(
+            render_footer(
+                "\n\n模型: {model}",
+                model="model-name",
+                raw_model="provider/model-name",
+                blank_line_before_footer=False,
+            ),
+            "\n模型: model-name",
+        )
+
+    def test_render_footer_empty_template(self) -> None:
+        self.assertEqual(
+            render_footer("", model="x", raw_model="x"),
+            "",
         )
 
 
-class TestModelFooterPlugin(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        _install_fake_astrbot()
-
-    def test_appends_model_and_response_effort_on_new_line(self) -> None:
+class TestModelFooterPlugin(PluginTestCase):
+    def _import_plugin(self):
         from astrbot.api.event import AstrMessageEvent
         from astrbot.api.message_components import Plain
         from astrbot.api.provider import LLMResponse
         from astrbot.api.star import Context
         from astrbot_plugin_model_footer.main import ModelFooterPlugin
 
+        return AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin
+
+    def test_command_group_is_registering_commandable(self) -> None:
+        from astrbot_plugin_model_footer.main import ModelFooterPlugin
+
+        self.assertTrue(hasattr(ModelFooterPlugin.modelfooter, "command"))
+
+    def test_appends_model_and_response_effort_on_new_line(self) -> None:
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+
         provider = types.SimpleNamespace(
             get_model=lambda: "provider/vendor/model-name",
             provider_config={"custom_extra_body": {"reasoning_effort": "xhigh"}},
         )
         plugin = ModelFooterPlugin(Context(provider=provider), config={})
-
         result = types.SimpleNamespace(
             chain=[Plain("你好，这是一条回复。\n")],
             is_llm_result=lambda: True,
@@ -397,25 +476,22 @@ class TestModelFooterPlugin(unittest.TestCase):
         )
 
     def test_fallback_to_local_provider_effort(self) -> None:
-        from astrbot.api.event import AstrMessageEvent
-        from astrbot.api.message_components import Plain
-        from astrbot.api.provider import LLMResponse
-        from astrbot.api.star import Context
-        from astrbot_plugin_model_footer.main import ModelFooterPlugin
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
 
         provider = types.SimpleNamespace(
-            get_model=lambda: "openai/gpt-5",
+            get_model=lambda: "provider/model-name",
             provider_config={"custom_extra_body": {"reasoning_effort": "xhigh"}},
         )
         plugin = ModelFooterPlugin(Context(provider=provider), config={})
-
         result = types.SimpleNamespace(
             chain=[Plain("正文内容")],
             is_llm_result=lambda: True,
         )
         event = AstrMessageEvent(result=result)
         resp = LLMResponse(
-            raw_completion=types.SimpleNamespace(model="openai/gpt-5")
+            raw_completion=types.SimpleNamespace(model="provider/model-name")
         )
 
         async def run():
@@ -425,21 +501,125 @@ class TestModelFooterPlugin(unittest.TestCase):
         asyncio.run(run())
         self.assertEqual(
             result.chain[-1].text,
-            "正文内容\n\n模型: gpt-5·xhigh",
+            "正文内容\n\n模型: model-name·xhigh",
         )
 
-    def test_skips_non_llm_result_by_default(self) -> None:
-        from astrbot.api.event import AstrMessageEvent
-        from astrbot.api.message_components import Plain
-        from astrbot.api.star import Context
-        from astrbot_plugin_model_footer.main import ModelFooterPlugin
+    def test_preserve_configured_suffix_from_response_name(self) -> None:
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
 
         provider = types.SimpleNamespace(
-            get_model=lambda: "openai/gpt-4o",
+            get_model=lambda: "provider/model-flash [0.08x]",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"preserve_configured_suffix": True, "show_reasoning_effort": False},
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+        resp = LLMResponse(
+            raw_completion=types.SimpleNamespace(model="model-flash")
+        )
+
+        async def run():
+            await plugin.on_llm_response(event, resp)
+            await plugin.on_decorating_result(event)
+
+        asyncio.run(run())
+        self.assertEqual(
+            result.chain[-1].text,
+            "正文内容\n\n模型: model-flash [0.08x]",
+        )
+
+    def test_model_source_provider_keeps_configured_name(self) -> None:
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-name [0.5x]",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"model_source": "provider", "show_reasoning_effort": False},
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+        resp = LLMResponse(
+            raw_completion=types.SimpleNamespace(model="normalized-name")
+        )
+
+        async def run():
+            await plugin.on_llm_response(event, resp)
+            await plugin.on_decorating_result(event)
+
+        asyncio.run(run())
+        self.assertEqual(
+            result.chain[-1].text,
+            "正文内容\n\n模型: model-name [0.5x]",
+        )
+
+    def test_streaming_result_is_skipped(self) -> None:
+        AstrMessageEvent, Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-name",
             provider_config={},
         )
         plugin = ModelFooterPlugin(Context(provider=provider), config={})
+        result = types.SimpleNamespace(
+            chain=[Plain("流式正文")],
+            is_llm_result=lambda: True,
+            result_content_type=types.SimpleNamespace(name="STREAMING_FINISH"),
+        )
+        event = AstrMessageEvent(result=result)
 
+        asyncio.run(plugin.on_decorating_result(event))
+        self.assertEqual(result.chain[-1].text, "流式正文")
+
+    def test_blank_line_disabled(self) -> None:
+        AstrMessageEvent, Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-name",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"blank_line_before_footer": False, "show_reasoning_effort": False},
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+
+        asyncio.run(plugin.on_decorating_result(event))
+        self.assertEqual(result.chain[-1].text, "正文内容\n模型: model-name")
+
+    def test_skips_non_llm_result_by_default(self) -> None:
+        AstrMessageEvent, Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-name",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(Context(provider=provider), config={})
         result = types.SimpleNamespace(
             chain=[Plain("帮助菜单")],
             is_llm_result=lambda: False,
@@ -450,20 +630,18 @@ class TestModelFooterPlugin(unittest.TestCase):
         self.assertEqual(result.chain[-1].text, "帮助菜单")
 
     def test_hides_effort_when_disabled(self) -> None:
-        from astrbot.api.event import AstrMessageEvent
-        from astrbot.api.message_components import Plain
-        from astrbot.api.star import Context
-        from astrbot_plugin_model_footer.main import ModelFooterPlugin
+        AstrMessageEvent, Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
 
         provider = types.SimpleNamespace(
-            get_model=lambda: "openai/gpt-5",
+            get_model=lambda: "provider/model-name",
             provider_config={"custom_extra_body": {"reasoning_effort": "high"}},
         )
         plugin = ModelFooterPlugin(
             Context(provider=provider),
             config={"show_reasoning_effort": False},
         )
-
         result = types.SimpleNamespace(
             chain=[Plain("测试回复")],
             is_llm_result=lambda: True,
@@ -471,10 +649,7 @@ class TestModelFooterPlugin(unittest.TestCase):
         event = AstrMessageEvent(result=result)
 
         asyncio.run(plugin.on_decorating_result(event))
-        self.assertEqual(
-            result.chain[-1].text,
-            "测试回复\n\n模型: gpt-5",
-        )
+        self.assertEqual(result.chain[-1].text, "测试回复\n\n模型: model-name")
 
 
 if __name__ == "__main__":

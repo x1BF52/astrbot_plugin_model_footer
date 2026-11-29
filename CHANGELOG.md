@@ -1,0 +1,28 @@
+# Changelog
+
+## v1.3.0
+
+- 新增 `preserve_configured_suffix`（默认关闭）与管理指令 `/modelfooter suffix on|off`：当 `auto` / `response` 模式采用的上游响应名不含倍率备注时，可自动把配置名末尾的 `[...]` / `【...】` 备注补回显示名。这修正了「上游返回规范化模型名导致配置里的倍率备注看起来被删除」的根因。
+- 显式跳过流式输出（`STREAMING_RESULT` / `STREAMING_FINISH`），避免对已发出的流式消息做无效装饰。
+- 规范化模板前导换行：`blank_line_before_footer` 现在对「模板自带 `\n`」的情况同样生效，不再被忽略。
+- 修复 `level="AUTO"` 且 `effort` 有值时推理强度漏检的问题。
+- 修复 `strip_tag_suffix` 会误伤 `[备注: xxx]` 中冒号的问题，改为只截断括号外最后一个冒号。
+- 简化 `render_footer()`：移除冗余的 `show_reasoning_effort` 参数；缓存单次装饰中的 provider 查询；抽取命令开关公共逻辑，减少重复代码。
+- 补齐 `CHANGELOG.md`、`__init__.py`、`short_desc` 与 `astrbot_version` 元数据（消除 AstrBot 的 `has no changelog file` 警告）。
+- 重构单元测试的 AstrBot stub 为 `patch.dict` 上下文，避免污染全局 `sys.modules`；补充倍率备注、流式跳过、模板换行、括号备注等测试。
+
+## v1.2.0
+
+- 新增 `strip_bracket_suffix`（默认关闭）与 `/modelfooter bracket on|off`：控制是否去除模型名末尾的 `[...]` / `【...】` 倍率或备注。
+- 推理强度读取支持 AstrBot 原生 `gm_thinking_config.level` / `anth_thinking_config.effort`。
+- 路径拆分改为忽略方括号内的 `/`，避免误切分备注。
+
+## v1.1.0
+
+- 模型信息行强制另起一行，新增 `blank_line_before_footer`。
+- 新增推理强度显示（`show_reasoning_effort`）与 `·{effort}` 自动追加。
+- 默认模板改为 `模型: {model}`；设置项示例改为通用名称。
+
+## v1.0.0
+
+- 初始版本：在 LLM 回复末尾附加模型名称，默认去除来源/渠道前缀。

@@ -14,13 +14,19 @@
     "type": "bool",
     "description": "去除冒号后的模型标签后缀",
     "default": false,
-    "hint": "关闭时保留如 model:tag 中的标签；开启后会去除冒号及之后内容"
+    "hint": "关闭时保留如 model:tag 中的标签；开启后会去除括号外最后一个冒号及之后内容，不会误伤 [备注: xxx] 里的冒号"
   },
   "strip_bracket_suffix": {
     "type": "bool",
     "description": "去除方括号倍率/备注后缀",
     "default": false,
-    "hint": "默认关闭（保留模型名中的倍率或备注标注）；开启后会自动去除末尾的 [...] 或 【...】 内容，例如 model-name [0.5x] 仅显示 model-name"
+    "hint": "默认关闭（保留倍率或备注标注）；开启后去除模型名末尾的 [...] 或 【...】。注意：若模型来源采用上游响应名且响应名本身不含备注，此开关不会产生影响"
+  },
+  "preserve_configured_suffix": {
+    "type": "bool",
+    "description": "保留配置名中的倍率/备注后缀",
+    "default": false,
+    "hint": "默认关闭。开启后，若 auto/response 模式采用的上游响应名不含方括号备注，而当前提供商配置名末尾带有 [...] 或 【...】，会自动把该备注补回显示名。与「去除方括号后缀」同时开启时，以去除为准"
   },
   "show_reasoning_effort": {
     "type": "bool",
@@ -32,13 +38,13 @@
     "type": "bool",
     "description": "模型信息行前空一行",
     "default": true,
-    "hint": "开启后在正文与模型信息之间保留一个空行；关闭则仅单换行，均不会与正文挤在同一行"
+    "hint": "开启后正文与模型信息之间保留一个空行；关闭则仅单换行。模板自带的前导换行会被统一规范化，因此无需在模板里手写 \\n"
   },
   "footer_template": {
     "type": "string",
     "description": "尾部显示模板",
     "default": "模型: {model}",
-    "hint": "支持变量 {model}（处理后的模型名）、{raw_model}（原始完整模型名）、{reasoning_effort}（推理强度）。未写 {reasoning_effort} 且开启推理强度显示时，会自动以 ·推理强度 形式追加"
+    "hint": "支持 {model}（处理后的模型名）、{raw_model}（采用的原始模型名）、{reasoning_effort}（推理强度）。未写 {reasoning_effort} 且开启推理强度显示时，会自动以 ·推理强度 形式追加；插件会保证另起一行，无需手写换行"
   },
   "model_source": {
     "type": "string",
@@ -51,10 +57,10 @@
     ],
     "labels": [
       "自动（优先响应元数据，回退到当前提供商）",
-      "优先当前提供商配置",
+      "优先当前提供商配置（保留配置名中的备注）",
       "仅使用响应元数据"
     ],
-    "hint": "推荐使用自动模式，可兼顾中转/聚合渠道与本地/官方接口"
+    "hint": "auto 更贴近上游实际返回的模型，但中转常返回规范化名称，可能不含配置里的倍率备注；若希望始终显示配置名（含备注），请选择「优先当前提供商配置」或开启「保留配置倍率备注」"
   },
   "only_llm_result": {
     "type": "bool",

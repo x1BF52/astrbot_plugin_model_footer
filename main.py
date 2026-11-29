@@ -12,6 +12,7 @@ from .model_name_utils import (
     extract_model_from_raw_completion,
     extract_reasoning_effort_from_provider_config,
     extract_reasoning_effort_from_raw_completion,
+    extract_trailing_bracket_suffix,
     normalize_model_name,
     render_footer,
 )
@@ -23,12 +24,16 @@ _EXTRA_REQUEST_MODEL = "_model_footer_request_model"
 _EXTRA_RESPONSE_EFFORT = "_model_footer_response_effort"
 _EXTRA_APPENDED = "_model_footer_appended"
 
+_STREAMING_CONTENT_TYPES = {"STREAMING_RESULT", "STREAMING_FINISH"}
+_ON_VALUES = {"on", "true", "1"}
+_OFF_VALUES = {"off", "false", "0"}
+
 
 @register(
     PLUGIN_NAME,
     "0x1BF52",
-    "在 LLM 回复结束时自动换行附加模型名称，支持去除来源前缀与可选显示推理强度。",
-    "v1.2.0",
+    "在 LLM 回复结束时自动换行附加模型名称，支持去除来源前缀、倍率备注与可选显示推理强度。",
+    "v1.3.0",
     "https://github.com/x1BF52/astrbot_plugin_model_footer",
 )
 class ModelFooterPlugin(Star):
@@ -50,7 +55,7 @@ class ModelFooterPlugin(Star):
         if isinstance(val, bool):
             return val
         if isinstance(val, str):
-            return val.strip().lower() in {"1", "true", "yes", "on"}
+            return val.strip().lower() in _ON_VALUES
         return bool(val)
 
     def _cfg_str(self, key: str, default: str) -> str:
@@ -66,6 +71,10 @@ class ModelFooterPlugin(Star):
                 save_fn()
             except Exception as exc:
                 logger.warning(f"[{PLUGIN_NAME}] failed to save config: {exc}")
+        else:
+            logger.debug(
+                f"[{PLUGIN_NAME}] config has no save_config(); change is in-memory only"
+            )
 
     def _get_using_provider(self, event: AstrMessageEvent) -> Any:
         umo = getattr(event, "unified_msg_origin", None)
@@ -75,8 +84,8 @@ class ModelFooterPlugin(Star):
             logger.debug(f"[{PLUGIN_NAME}] get_using_provider failed: {exc}")
             return None
 
-    def _get_provider_model_name(self, event: AstrMessageEvent) -> str:
-        provider = self._get_using_provider(event)
+    @staticmethod
+    def _get_provider_model_name(provider: Any) -> str:
         if provider is None:
             return ""
 
@@ -101,15 +110,16 @@ class ModelFooterPlugin(Star):
 
         return ""
 
-    def _get_provider_reasoning_effort(self, event: AstrMessageEvent) -> str:
-        provider = self._get_using_provider(event)
+    @staticmethod
+    def _get_provider_reasoning_effort(provider: Any) -> str:
         if provider is None:
             return ""
-
         provider_config = getattr(provider, "provider_config", None)
         return extract_reasoning_effort_from_provider_config(provider_config)
 
-    def _resolve_raw_model_name(self, event: AstrMessageEvent) -> str:
+    def _resolve_raw_model_name(
+        self, event: AstrMessageEvent, provider: Any
+    ) -> str:
         source = self._cfg_str("model_source", "auto").strip().lower()
         response_model = str(event.get_extra(_EXTRA_RESPONSE_MODEL) or "").strip()
         request_model = str(event.get_extra(_EXTRA_REQUEST_MODEL) or "").strip()
@@ -118,20 +128,28 @@ class ModelFooterPlugin(Star):
             return response_model
 
         if source == "provider":
-            provider_model = self._get_provider_model_name(event)
-            return provider_model or request_model or response_model
+            return (
+                self._get_provider_model_name(provider)
+                or request_model
+                or response_model
+            )
 
-        if response_model:
-            return response_model
-        if request_model:
-            return request_model
-        return self._get_provider_model_name(event)
+        # Default "auto": prefer actual response metadata, then explicit
+        # request model, then the configured provider model.
+        return response_model or request_model or self._get_provider_model_name(provider)
 
-    def _resolve_reasoning_effort(self, event: AstrMessageEvent) -> str:
+    def _resolve_reasoning_effort(
+        self, event: AstrMessageEvent, provider: Any
+    ) -> str:
         response_effort = str(event.get_extra(_EXTRA_RESPONSE_EFFORT) or "").strip()
         if response_effort:
             return response_effort
-        return self._get_provider_reasoning_effort(event)
+        return self._get_provider_reasoning_effort(provider)
+
+    @staticmethod
+    def _is_streaming_result(result: Any) -> bool:
+        content_type = getattr(result, "result_content_type", None)
+        return getattr(content_type, "name", "") in _STREAMING_CONTENT_TYPES
 
     @filter.on_llm_request()
     async def on_llm_request(
@@ -162,7 +180,6 @@ class ModelFooterPlugin(Star):
     async def on_decorating_result(self, event: AstrMessageEvent) -> None:
         if not self._cfg_bool("enabled", True):
             return
-
         if event.get_extra(_EXTRA_APPENDED):
             return
 
@@ -170,27 +187,49 @@ class ModelFooterPlugin(Star):
         if result is None or not result.chain:
             return
 
+        # Streaming output has already been sent; decorating it is a no-op and
+        # can interfere with other plugins, so skip it explicitly.
+        if self._is_streaming_result(result):
+            return
+
         if self._cfg_bool("only_llm_result", True):
             is_llm_fn = getattr(result, "is_llm_result", None)
             if callable(is_llm_fn) and not is_llm_fn():
                 return
 
-        raw_model = self._resolve_raw_model_name(event)
+        # Resolve the provider once per decoration to avoid repeated lookups.
+        provider = self._get_using_provider(event)
+        raw_model = self._resolve_raw_model_name(event, provider)
         if not raw_model:
             return
 
+        strip_bracket = self._cfg_bool("strip_bracket_suffix", False)
         display_model = normalize_model_name(
             raw_model,
             strip_source_prefix=self._cfg_bool("strip_source_prefix", True),
             strip_tag_suffix=self._cfg_bool("strip_tag_suffix", False),
-            strip_bracket_suffix=self._cfg_bool("strip_bracket_suffix", False),
+            strip_bracket_suffix=strip_bracket,
         )
         if not display_model:
             return
 
+        # With model_source=auto the upstream often returns a normalized model
+        # id without the configured pricing/remark suffix. Optionally restore it
+        # from the configured model name so "[0.08x]" style remarks stay visible.
+        if (
+            self._cfg_bool("preserve_configured_suffix", False)
+            and not strip_bracket
+            and "[" not in display_model
+            and "【" not in display_model
+        ):
+            configured_model = self._get_provider_model_name(provider)
+            suffix = extract_trailing_bracket_suffix(configured_model)
+            if suffix:
+                display_model = f"{display_model} {suffix}"
+
         show_effort = self._cfg_bool("show_reasoning_effort", True)
         reasoning_effort = (
-            self._resolve_reasoning_effort(event) if show_effort else ""
+            self._resolve_reasoning_effort(event, provider) if show_effort else ""
         )
 
         template = self._cfg_str("footer_template", "模型: {model}")
@@ -199,7 +238,6 @@ class ModelFooterPlugin(Star):
             model=display_model,
             raw_model=raw_model,
             reasoning_effort=reasoning_effort,
-            show_reasoning_effort=show_effort,
             blank_line_before_footer=self._cfg_bool("blank_line_before_footer", True),
         )
         if not footer:
@@ -213,6 +251,27 @@ class ModelFooterPlugin(Star):
 
         event.set_extra(_EXTRA_APPENDED, True)
 
+    def _toggle_config(
+        self,
+        event: AstrMessageEvent,
+        mode: str,
+        key: str,
+        on_msg: str,
+        off_msg: str,
+        usage: str,
+    ):
+        normalized = (mode or "").strip().lower()
+        if normalized in _ON_VALUES:
+            self.config[key] = True
+            self._save_config_if_supported()
+            yield event.plain_result(on_msg)
+        elif normalized in _OFF_VALUES:
+            self.config[key] = False
+            self._save_config_if_supported()
+            yield event.plain_result(off_msg)
+        else:
+            yield event.plain_result(usage)
+
     @filter.command_group("modelfooter")
     def modelfooter(self) -> None:
         """回复尾部模型名称显示管理命令组"""
@@ -220,17 +279,19 @@ class ModelFooterPlugin(Star):
     @modelfooter.command("status")
     async def cmd_status(self, event: AstrMessageEvent):
         """查看当前模型名称尾部显示配置及当前会话预览"""
+        provider = self._get_using_provider(event)
         enabled = self._cfg_bool("enabled", True)
         strip_prefix = self._cfg_bool("strip_source_prefix", True)
         strip_tag = self._cfg_bool("strip_tag_suffix", False)
         strip_bracket = self._cfg_bool("strip_bracket_suffix", False)
+        preserve_suffix = self._cfg_bool("preserve_configured_suffix", False)
         show_effort = self._cfg_bool("show_reasoning_effort", True)
         blank_line = self._cfg_bool("blank_line_before_footer", True)
         source = self._cfg_str("model_source", "auto")
         only_llm = self._cfg_bool("only_llm_result", True)
         template = self._cfg_str("footer_template", "模型: {model}")
 
-        raw_model = self._get_provider_model_name(event)
+        raw_model = self._get_provider_model_name(provider)
         display_model = (
             normalize_model_name(
                 raw_model,
@@ -241,14 +302,13 @@ class ModelFooterPlugin(Star):
             if raw_model
             else ""
         )
-        provider_effort = self._get_provider_reasoning_effort(event)
+        provider_effort = self._get_provider_reasoning_effort(provider)
         preview = (
             render_footer(
                 template,
                 model=display_model,
                 raw_model=raw_model,
-                reasoning_effort=provider_effort,
-                show_reasoning_effort=show_effort,
+                reasoning_effort=provider_effort if show_effort else "",
                 blank_line_before_footer=blank_line,
             ).lstrip("\n")
             if display_model
@@ -261,77 +321,103 @@ class ModelFooterPlugin(Star):
             f"- 去除来源前缀：{'开启' if strip_prefix else '关闭'}",
             f"- 去除冒号标签：{'开启' if strip_tag else '关闭'}",
             f"- 去除方括号后缀：{'开启' if strip_bracket else '关闭'}",
+            f"- 保留配置倍率备注：{'开启' if preserve_suffix else '关闭'}",
             f"- 显示推理强度：{'开启' if show_effort else '关闭'}",
             f"- 尾部前空一行：{'开启' if blank_line else '关闭'}",
             f"- 模型来源策略：{source}",
             f"- 仅对 LLM 回复生效：{'开启' if only_llm else '关闭'}",
             f"- 显示模板：{template}",
-            f"- 当前会话原始模型：{raw_model or '未知'}",
+            f"- 当前会话配置模型：{raw_model or '未知'}",
             f"- 当前本地推理强度配置：{provider_effort or '未配置'}",
             f"- 当前会话显示预览：{preview}",
         ]
+        if source == "auto":
+            lines.append(
+                "- 提示：auto 模式优先采用上游响应模型名；若上游返回规范化名称，"
+                "配置里的倍率备注需开启「保留配置倍率备注」才会显示"
+            )
         yield event.plain_result("\n".join(lines))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("on")
     async def cmd_enable(self, event: AstrMessageEvent):
         """开启回复尾部模型名称显示"""
-        self.config["enabled"] = True
-        self._save_config_if_supported()
-        yield event.plain_result("已开启回复尾部模型名称显示。")
+        for reply in self._toggle_config(
+            event,
+            "on",
+            "enabled",
+            "已开启回复尾部模型名称显示。",
+            "已关闭回复尾部模型名称显示。",
+            "用法：/modelfooter on",
+        ):
+            yield reply
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("off")
     async def cmd_disable(self, event: AstrMessageEvent):
         """关闭回复尾部模型名称显示"""
-        self.config["enabled"] = False
-        self._save_config_if_supported()
-        yield event.plain_result("已关闭回复尾部模型名称显示。")
+        for reply in self._toggle_config(
+            event,
+            "off",
+            "enabled",
+            "已开启回复尾部模型名称显示。",
+            "已关闭回复尾部模型名称显示。",
+            "用法：/modelfooter off",
+        ):
+            yield reply
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("strip")
     async def cmd_strip(self, event: AstrMessageEvent, mode: str = ""):
         """设置是否去除来源前缀：/modelfooter strip on|off"""
-        normalized = mode.strip().lower()
-        if normalized in {"on", "true", "1"}:
-            self.config["strip_source_prefix"] = True
-            self._save_config_if_supported()
-            yield event.plain_result("已开启去除来源前缀（仅显示模型名）。")
-        elif normalized in {"off", "false", "0"}:
-            self.config["strip_source_prefix"] = False
-            self._save_config_if_supported()
-            yield event.plain_result("已关闭去除来源前缀（显示完整原始模型名）。")
-        else:
-            yield event.plain_result("用法：/modelfooter strip on 或 /modelfooter strip off")
+        for reply in self._toggle_config(
+            event,
+            mode,
+            "strip_source_prefix",
+            "已开启去除来源前缀（仅显示模型名）。",
+            "已关闭去除来源前缀（显示完整原始模型名）。",
+            "用法：/modelfooter strip on 或 /modelfooter strip off",
+        ):
+            yield reply
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("effort")
     async def cmd_effort(self, event: AstrMessageEvent, mode: str = ""):
         """设置是否显示推理强度：/modelfooter effort on|off"""
-        normalized = mode.strip().lower()
-        if normalized in {"on", "true", "1"}:
-            self.config["show_reasoning_effort"] = True
-            self._save_config_if_supported()
-            yield event.plain_result("已开启推理强度显示。")
-        elif normalized in {"off", "false", "0"}:
-            self.config["show_reasoning_effort"] = False
-            self._save_config_if_supported()
-            yield event.plain_result("已关闭推理强度显示。")
-        else:
-            yield event.plain_result("用法：/modelfooter effort on 或 /modelfooter effort off")
+        for reply in self._toggle_config(
+            event,
+            mode,
+            "show_reasoning_effort",
+            "已开启推理强度显示。",
+            "已关闭推理强度显示。",
+            "用法：/modelfooter effort on 或 /modelfooter effort off",
+        ):
+            yield reply
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("bracket")
     async def cmd_bracket(self, event: AstrMessageEvent, mode: str = ""):
         """设置是否去除方括号倍率/备注后缀：/modelfooter bracket on|off"""
-        normalized = mode.strip().lower()
-        if normalized in {"on", "true", "1"}:
-            self.config["strip_bracket_suffix"] = True
-            self._save_config_if_supported()
-            yield event.plain_result("已开启去除方括号倍率/备注后缀。")
-        elif normalized in {"off", "false", "0"}:
-            self.config["strip_bracket_suffix"] = False
-            self._save_config_if_supported()
-            yield event.plain_result("已关闭去除方括号倍率/备注后缀（保留原标注）。")
-        else:
-            yield event.plain_result("用法：/modelfooter bracket on 或 /modelfooter bracket off")
+        for reply in self._toggle_config(
+            event,
+            mode,
+            "strip_bracket_suffix",
+            "已开启去除方括号倍率/备注后缀。",
+            "已关闭去除方括号倍率/备注后缀（保留原标注）。",
+            "用法：/modelfooter bracket on 或 /modelfooter bracket off",
+        ):
+            yield reply
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @modelfooter.command("suffix")
+    async def cmd_suffix(self, event: AstrMessageEvent, mode: str = ""):
+        """设置是否保留配置名中的倍率备注：/modelfooter suffix on|off"""
+        for reply in self._toggle_config(
+            event,
+            mode,
+            "preserve_configured_suffix",
+            "已开启保留配置倍率备注（上游响应名不含备注时自动补回）。",
+            "已关闭保留配置倍率备注（沿用上游响应名）。",
+            "用法：/modelfooter suffix on 或 /modelfooter suffix off",
+        ):
+            yield reply
