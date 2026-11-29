@@ -12,6 +12,25 @@ def _clean_non_empty_str(value: Any) -> str:
     return ""
 
 
+def _normalize_effort_value(value: Any) -> str:
+    """Normalize a reasoning effort / thinking level value to lowercase text."""
+    text = _clean_non_empty_str(value)
+    if not text:
+        return ""
+    lowered = text.lower()
+    if lowered in {"auto", "default"}:
+        return ""
+    return lowered
+
+
+def _get_field(obj: Any, key: str) -> Any:
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
 def extract_model_from_raw_completion(raw_completion: Any) -> str:
     """Extract the model name from an LLM provider's raw completion payload.
 
@@ -21,19 +40,80 @@ def extract_model_from_raw_completion(raw_completion: Any) -> str:
     if raw_completion is None:
         return ""
 
-    if isinstance(raw_completion, Mapping):
-        for key in ("model", "model_version", "model_name"):
-            val = _clean_non_empty_str(raw_completion.get(key))
-            if val:
-                return val
-        return ""
-
-    for attr in ("model", "model_version", "model_name"):
-        val = _clean_non_empty_str(getattr(raw_completion, attr, None))
+    for key in ("model", "model_version", "model_name"):
+        val = _clean_non_empty_str(_get_field(raw_completion, key))
         if val:
             return val
 
     return ""
+
+
+def extract_reasoning_effort_from_raw_completion(raw_completion: Any) -> str:
+    """Extract reasoning effort from a raw completion payload when available.
+
+    OpenAI Responses API responses include ``reasoning.effort``. Most other
+    endpoints (such as standard Chat Completions) do not echo the effective
+    reasoning effort in their response payload.
+    """
+    if raw_completion is None:
+        return ""
+
+    reasoning = _get_field(raw_completion, "reasoning")
+    if reasoning is not None:
+        effort = _normalize_effort_value(_get_field(reasoning, "effort"))
+        if effort:
+            return effort
+
+    for key in ("reasoning_effort", "thinking_level"):
+        effort = _normalize_effort_value(_get_field(raw_completion, key))
+        if effort:
+            return effort
+
+    return ""
+
+
+def _extract_effort_from_mapping(data: Any) -> str:
+    if not isinstance(data, Mapping):
+        return ""
+
+    for key in ("reasoning_effort", "thinking_level"):
+        effort = _normalize_effort_value(data.get(key))
+        if effort:
+            return effort
+
+    reasoning = data.get("reasoning")
+    if isinstance(reasoning, Mapping):
+        effort = _normalize_effort_value(reasoning.get("effort"))
+        if effort:
+            return effort
+
+    thinking = data.get("thinking")
+    if isinstance(thinking, Mapping):
+        effort = _normalize_effort_value(
+            thinking.get("level") or thinking.get("effort")
+        )
+        if effort:
+            return effort
+
+    return ""
+
+
+def extract_reasoning_effort_from_provider_config(provider_config: Any) -> str:
+    """Extract configured reasoning effort from an AstrBot provider config dict.
+
+    Checks ``custom_extra_body``, ``model_config``, and top-level provider
+    config keys (including OpenAI ``reasoning_effort`` / ``reasoning.effort``
+    and Gemini ``thinking.level``).
+    """
+    if not isinstance(provider_config, Mapping):
+        return ""
+
+    for subkey in ("custom_extra_body", "model_config"):
+        effort = _extract_effort_from_mapping(provider_config.get(subkey))
+        if effort:
+            return effort
+
+    return _extract_effort_from_mapping(provider_config)
 
 
 def normalize_model_name(
@@ -45,8 +125,8 @@ def normalize_model_name(
     """Normalize a raw model identifier for display.
 
     Examples:
-        - ``"mp/ai-studio/gemini-4-hydrogen"`` with ``strip_source_prefix=True``
-          -> ``"gemini-4-hydrogen"``
+        - ``"provider/vendor/model-name"`` with ``strip_source_prefix=True``
+          -> ``"model-name"``
         - ``"openai/gpt-4o"`` with ``strip_source_prefix=True``
           -> ``"gpt-4o"``
         - ``"ollama/qwen2.5:14b"`` with ``strip_source_prefix=True, strip_tag_suffix=False``
@@ -59,7 +139,6 @@ def normalize_model_name(
         return ""
 
     if strip_source_prefix:
-        # Normalize Windows-style backslashes just in case and split on '/'
         normalized_path = name.replace("\\", "/")
         parts = [part.strip() for part in normalized_path.split("/") if part.strip()]
         if not parts:
@@ -74,10 +153,45 @@ def normalize_model_name(
     return name
 
 
-def render_footer(template: str, *, model: str, raw_model: str) -> str:
-    """Render the footer template safely without crashing on custom braces."""
+def render_footer(
+    template: str,
+    *,
+    model: str,
+    raw_model: str,
+    reasoning_effort: str = "",
+    show_reasoning_effort: bool = True,
+    blank_line_before_footer: bool = True,
+) -> str:
+    """Render the footer line safely with guaranteed newline separation.
+
+    If ``show_reasoning_effort`` is True and ``reasoning_effort`` is non-empty:
+    - When ``{reasoning_effort}`` is present in ``template``, it is substituted directly.
+    - Otherwise, ``·{reasoning_effort}`` is appended automatically.
+
+    Unless ``template`` already begins with a newline, leading newline(s) are
+    prepended so the model line never sticks to the body text.
+    """
     if not template:
         return ""
 
     resolved = template.replace("\\n", "\n")
-    return resolved.replace("{model}", model).replace("{raw_model}", raw_model)
+    effort_text = reasoning_effort if show_reasoning_effort else ""
+    has_effort_placeholder = "{reasoning_effort}" in resolved
+
+    rendered = (
+        resolved.replace("{model}", model)
+        .replace("{raw_model}", raw_model)
+        .replace("{reasoning_effort}", effort_text)
+    )
+
+    if effort_text and not has_effort_placeholder:
+        rendered = f"{rendered}·{effort_text}"
+
+    if not rendered.strip():
+        return ""
+
+    if not rendered.startswith("\n"):
+        prefix = "\n\n" if blank_line_before_footer else "\n"
+        rendered = f"{prefix}{rendered}"
+
+    return rendered

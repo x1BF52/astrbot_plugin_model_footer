@@ -1,6 +1,6 @@
 name: astrbot_plugin_model_footer
 display_name: 回复模型名称显示 (Model Footer)
-desc: 在 LLM 回复结束时自动附加当前回复使用的模型名称，默认仅显示模型名并自动去除来源/渠道前缀（例如 mp/ai-studio/gemini-4-hydrogen 仅显示 gemini-4-hydrogen）。
-version: v1.0.0
+desc: 在 LLM 回复结束时自动换行附加当前回复使用的模型名称，支持去除来源/渠道前缀（仅显示模型名）与可选显示推理强度。
+version: v1.1.0
 author: "0x1BF52"
 repo: https://github.com/x1BF52/astrbot_plugin_model_footer

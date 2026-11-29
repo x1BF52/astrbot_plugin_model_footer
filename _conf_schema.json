@@ -8,19 +8,31 @@
     "type": "bool",
     "description": "仅显示模型名（去除来源/渠道前缀）",
     "default": true,
-    "hint": "开启后会自动去除路径中的来源前缀，例如 mp/ai-studio/gemini-4-hydrogen 仅显示 gemini-4-hydrogen"
+    "hint": "开启后会自动去除路径中的来源前缀，例如 provider/vendor/model-name 仅显示 model-name"
   },
   "strip_tag_suffix": {
     "type": "bool",
     "description": "去除冒号后的模型标签后缀",
     "default": false,
-    "hint": "关闭时保留如 qwen2.5:14b；开启后会去除冒号及之后内容（如 qwen2.5:14b -> qwen2.5）"
+    "hint": "关闭时保留如 model:tag 中的标签；开启后会去除冒号及之后内容"
+  },
+  "show_reasoning_effort": {
+    "type": "bool",
+    "description": "显示推理强度（reasoning effort）",
+    "default": true,
+    "hint": "优先读取响应元数据中的推理强度（如 Responses API），无返回时回退读取本地提供商配置；若未配置或无法获取则自动省略。注：多数接口不回传云端实际路由/降级后的强度，仅可反映本地请求配置"
+  },
+  "blank_line_before_footer": {
+    "type": "bool",
+    "description": "模型信息行前空一行",
+    "default": true,
+    "hint": "开启后在正文与模型信息之间保留一个空行；关闭则仅单换行，均不会与正文挤在同一行"
   },
   "footer_template": {
     "type": "string",
     "description": "尾部显示模板",
-    "default": "\n\nModel: {model}",
-    "hint": "支持变量 {model}（处理后的模型名）和 {raw_model}（原始完整模型名），支持 \\n 换行"
+    "default": "模型: {model}",
+    "hint": "支持变量 {model}（处理后的模型名）、{raw_model}（原始完整模型名）、{reasoning_effort}（推理强度）。未写 {reasoning_effort} 且开启推理强度显示时，会自动以 ·推理强度 形式追加"
   },
   "model_source": {
     "type": "string",

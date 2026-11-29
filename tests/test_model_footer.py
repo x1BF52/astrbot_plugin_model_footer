@@ -12,6 +12,8 @@ if str(ROOT_DIR.parent) not in sys.path:
 
 from astrbot_plugin_model_footer.model_name_utils import (
     extract_model_from_raw_completion,
+    extract_reasoning_effort_from_provider_config,
+    extract_reasoning_effort_from_raw_completion,
     normalize_model_name,
     render_footer,
 )
@@ -146,37 +148,37 @@ def _install_fake_astrbot() -> None:
 class TestModelNameUtils(unittest.TestCase):
     def test_strip_source_prefix_examples(self) -> None:
         self.assertEqual(
-            normalize_model_name("mp/ai-studio/gemini-4-hydrogen"),
-            "gemini-4-hydrogen",
+            normalize_model_name("provider/vendor/model-name"),
+            "model-name",
         )
         self.assertEqual(
             normalize_model_name("openai/gpt-4o-mini"),
             "gpt-4o-mini",
         )
         self.assertEqual(
-            normalize_model_name("openrouter/anthropic/claude-3.7-sonnet"),
-            "claude-3.7-sonnet",
+            normalize_model_name("openrouter/anthropic/claude-sonnet-4"),
+            "claude-sonnet-4",
         )
         self.assertEqual(
-            normalize_model_name("  mp/ai-studio/gemini-4-hydrogen/  "),
-            "gemini-4-hydrogen",
+            normalize_model_name("  provider/vendor/model-name/  "),
+            "model-name",
         )
         self.assertEqual(
-            normalize_model_name("mp\\ai-studio\\gemini-4-hydrogen"),
-            "gemini-4-hydrogen",
+            normalize_model_name("provider\\vendor\\model-name"),
+            "model-name",
         )
         self.assertEqual(
-            normalize_model_name("gemini-4-hydrogen"),
-            "gemini-4-hydrogen",
+            normalize_model_name("gpt-4o"),
+            "gpt-4o",
         )
 
     def test_keep_full_name_when_strip_disabled(self) -> None:
         self.assertEqual(
             normalize_model_name(
-                "mp/ai-studio/gemini-4-hydrogen",
+                "provider/vendor/model-name",
                 strip_source_prefix=False,
             ),
-            "mp/ai-studio/gemini-4-hydrogen",
+            "provider/vendor/model-name",
         )
 
     def test_tag_suffix_handling(self) -> None:
@@ -195,13 +197,13 @@ class TestModelNameUtils(unittest.TestCase):
         self.assertEqual(normalize_model_name("///"), "")
 
     def test_extract_model_from_raw_completion(self) -> None:
-        openai_obj = types.SimpleNamespace(model="mp/ai-studio/gemini-4-hydrogen")
+        openai_obj = types.SimpleNamespace(model="provider/vendor/model-name")
         google_obj = types.SimpleNamespace(model_version="models/gemini-2.5-pro")
         dict_obj = {"model": "openai/gpt-4o"}
 
         self.assertEqual(
             extract_model_from_raw_completion(openai_obj),
-            "mp/ai-studio/gemini-4-hydrogen",
+            "provider/vendor/model-name",
         )
         self.assertEqual(
             extract_model_from_raw_completion(google_obj),
@@ -213,22 +215,77 @@ class TestModelNameUtils(unittest.TestCase):
         )
         self.assertEqual(extract_model_from_raw_completion(None), "")
 
-    def test_render_footer(self) -> None:
+    def test_extract_reasoning_effort(self) -> None:
+        responses_obj = types.SimpleNamespace(
+            reasoning=types.SimpleNamespace(effort="HIGH")
+        )
+        self.assertEqual(
+            extract_reasoning_effort_from_raw_completion(responses_obj),
+            "high",
+        )
+        self.assertEqual(
+            extract_reasoning_effort_from_raw_completion(
+                {"reasoning": {"effort": "xhigh"}}
+            ),
+            "xhigh",
+        )
+        self.assertEqual(
+            extract_reasoning_effort_from_raw_completion({"reasoning": {"effort": "auto"}}),
+            "",
+        )
+
+        self.assertEqual(
+            extract_reasoning_effort_from_provider_config(
+                {"custom_extra_body": {"reasoning_effort": "medium"}}
+            ),
+            "medium",
+        )
+        self.assertEqual(
+            extract_reasoning_effort_from_provider_config(
+                {"custom_extra_body": {"reasoning": {"effort": "high"}}}
+            ),
+            "high",
+        )
+        self.assertEqual(
+            extract_reasoning_effort_from_provider_config(
+                {"thinking": {"level": "LOW"}}
+            ),
+            "low",
+        )
+
+    def test_render_footer_newline_and_effort(self) -> None:
         self.assertEqual(
             render_footer(
-                "\\n\\nModel: {model}",
-                model="gemini-4-hydrogen",
-                raw_model="mp/ai-studio/gemini-4-hydrogen",
+                "模型: {model}",
+                model="gpt-5",
+                raw_model="openai/gpt-5",
+                reasoning_effort="high",
+                show_reasoning_effort=True,
+                blank_line_before_footer=True,
             ),
-            "\n\nModel: gemini-4-hydrogen",
+            "\n\n模型: gpt-5·high",
         )
         self.assertEqual(
             render_footer(
-                "\n[{model}] ({raw_model}) {untouched}",
-                model="gemini-4-hydrogen",
-                raw_model="mp/ai-studio/gemini-4-hydrogen",
+                "模型: {model}",
+                model="gpt-4o",
+                raw_model="openai/gpt-4o",
+                reasoning_effort="",
+                show_reasoning_effort=True,
+                blank_line_before_footer=False,
             ),
-            "\n[gemini-4-hydrogen] (mp/ai-studio/gemini-4-hydrogen) {untouched}",
+            "\n模型: gpt-4o",
+        )
+        self.assertEqual(
+            render_footer(
+                "模型: {model} ({reasoning_effort})",
+                model="gpt-5",
+                raw_model="openai/gpt-5",
+                reasoning_effort="medium",
+                show_reasoning_effort=True,
+                blank_line_before_footer=True,
+            ),
+            "\n\n模型: gpt-5 (medium)",
         )
 
 
@@ -237,7 +294,7 @@ class TestModelFooterPlugin(unittest.TestCase):
     def setUpClass(cls) -> None:
         _install_fake_astrbot()
 
-    def test_appends_stripped_model_name_to_llm_reply(self) -> None:
+    def test_appends_model_and_response_effort_on_new_line(self) -> None:
         from astrbot.api.event import AstrMessageEvent
         from astrbot.api.message_components import Plain
         from astrbot.api.provider import LLMResponse
@@ -245,7 +302,8 @@ class TestModelFooterPlugin(unittest.TestCase):
         from astrbot_plugin_model_footer.main import ModelFooterPlugin
 
         provider = types.SimpleNamespace(
-            get_model=lambda: "mp/ai-studio/gemini-4-hydrogen"
+            get_model=lambda: "provider/vendor/model-name",
+            provider_config={"custom_extra_body": {"reasoning_effort": "xhigh"}},
         )
         plugin = ModelFooterPlugin(Context(provider=provider), config={})
 
@@ -255,19 +313,53 @@ class TestModelFooterPlugin(unittest.TestCase):
         )
         event = AstrMessageEvent(result=result)
         resp = LLMResponse(
-            raw_completion=types.SimpleNamespace(model="mp/ai-studio/gemini-4-hydrogen")
+            raw_completion=types.SimpleNamespace(
+                model="provider/vendor/model-name",
+                reasoning=types.SimpleNamespace(effort="high"),
+            )
         )
 
         async def run():
             await plugin.on_llm_response(event, resp)
             await plugin.on_decorating_result(event)
-            # Calling twice must not duplicate footer
             await plugin.on_decorating_result(event)
 
         asyncio.run(run())
         self.assertEqual(
             result.chain[-1].text,
-            "你好，这是一条回复。\n\nModel: gemini-4-hydrogen",
+            "你好，这是一条回复。\n\n模型: model-name·high",
+        )
+
+    def test_fallback_to_local_provider_effort(self) -> None:
+        from astrbot.api.event import AstrMessageEvent
+        from astrbot.api.message_components import Plain
+        from astrbot.api.provider import LLMResponse
+        from astrbot.api.star import Context
+        from astrbot_plugin_model_footer.main import ModelFooterPlugin
+
+        provider = types.SimpleNamespace(
+            get_model=lambda: "openai/gpt-5",
+            provider_config={"custom_extra_body": {"reasoning_effort": "xhigh"}},
+        )
+        plugin = ModelFooterPlugin(Context(provider=provider), config={})
+
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+        resp = LLMResponse(
+            raw_completion=types.SimpleNamespace(model="openai/gpt-5")
+        )
+
+        async def run():
+            await plugin.on_llm_response(event, resp)
+            await plugin.on_decorating_result(event)
+
+        asyncio.run(run())
+        self.assertEqual(
+            result.chain[-1].text,
+            "正文内容\n\n模型: gpt-5·xhigh",
         )
 
     def test_skips_non_llm_result_by_default(self) -> None:
@@ -277,7 +369,8 @@ class TestModelFooterPlugin(unittest.TestCase):
         from astrbot_plugin_model_footer.main import ModelFooterPlugin
 
         provider = types.SimpleNamespace(
-            get_model=lambda: "mp/ai-studio/gemini-4-hydrogen"
+            get_model=lambda: "openai/gpt-4o",
+            provider_config={},
         )
         plugin = ModelFooterPlugin(Context(provider=provider), config={})
 
@@ -290,16 +383,20 @@ class TestModelFooterPlugin(unittest.TestCase):
         asyncio.run(plugin.on_decorating_result(event))
         self.assertEqual(result.chain[-1].text, "帮助菜单")
 
-    def test_fallback_to_provider_when_raw_completion_missing(self) -> None:
+    def test_hides_effort_when_disabled(self) -> None:
         from astrbot.api.event import AstrMessageEvent
         from astrbot.api.message_components import Plain
         from astrbot.api.star import Context
         from astrbot_plugin_model_footer.main import ModelFooterPlugin
 
         provider = types.SimpleNamespace(
-            get_model=lambda: "mp/ai-studio/gemini-4-hydrogen"
+            get_model=lambda: "openai/gpt-5",
+            provider_config={"custom_extra_body": {"reasoning_effort": "high"}},
         )
-        plugin = ModelFooterPlugin(Context(provider=provider), config={})
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"show_reasoning_effort": False},
+        )
 
         result = types.SimpleNamespace(
             chain=[Plain("测试回复")],
@@ -310,7 +407,7 @@ class TestModelFooterPlugin(unittest.TestCase):
         asyncio.run(plugin.on_decorating_result(event))
         self.assertEqual(
             result.chain[-1].text,
-            "测试回复\n\nModel: gemini-4-hydrogen",
+            "测试回复\n\n模型: gpt-5",
         )
 
 
