@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.5.0
+
+- 将原有的 `strip_bracket_suffix` 与 `preserve_configured_suffix` 两个互相容易混淆的开关合并为单一正向开关 `show_bracket_suffix`（默认开启）：开启时保留末尾 `[...]` / `【...】` 倍率/备注，上游响应未返回备注时自动从提供商配置补回；关闭时统一隐藏。保留对旧配置键 `strip_bracket_suffix` 的兼容回退。
+- 补回倍率/备注后缀时，若提供商 `model` 字段未带备注，进一步回退检查提供商 `id`（兼容把 `[0.5x]` 写在提供商 ID 里的配置习惯）。
+- 全面精简 `_conf_schema.json` 设置项描述与提示文案，并按常用程度重新排序，改善 WebUI 配置面板可读性。
+- 同步简化 `/modelfooter status` 状态项，使预览逻辑与实际运行行为保持一致；`/modelfooter bracket on|off`（及兼容别名 `/modelfooter suffix on|off`）统一控制 `show_bracket_suffix`。
+
 ## v1.4.1
 
 - 修复 `strip_tag_suffix=True` 与 `strip_bracket_suffix=False` 同时生效时，冒号截断会连带删除末尾 `[...]` / `【...】` 备注的问题；统一抽取 `_split_trailing_bracket_suffix()`，先分离备注再处理主体。

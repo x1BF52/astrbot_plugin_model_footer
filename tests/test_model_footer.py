@@ -1184,6 +1184,161 @@ class TestModelFooterPlugin(PluginTestCase):
             "正文内容\n\n模型: second-model",
         )
 
+    def test_show_bracket_suffix_enabled_by_default_restores_configured_remark(self) -> None:
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "local_workbuddy/minimax-m3.1-flash [0.08x]",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"show_reasoning_effort": False},
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+        resp = LLMResponse(
+            raw_completion=types.SimpleNamespace(model="minimax-m3.1-flash")
+        )
+
+        async def run():
+            await plugin.on_llm_response(event, resp)
+            await plugin.on_decorating_result(event)
+
+        asyncio.run(run())
+        self.assertEqual(
+            result.chain[-1].text,
+            "正文内容\n\n模型: minimax-m3.1-flash [0.08x]",
+        )
+
+    def test_show_bracket_suffix_restores_from_provider_id(self) -> None:
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "gpt-4o",
+            provider_config={"id": "relay/gpt-4o [0.5x]"},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"show_reasoning_effort": False},
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+        resp = LLMResponse(raw_completion=types.SimpleNamespace(model="gpt-4o"))
+
+        async def run():
+            await plugin.on_llm_response(event, resp)
+            await plugin.on_decorating_result(event)
+
+        asyncio.run(run())
+        self.assertEqual(
+            result.chain[-1].text,
+            "正文内容\n\n模型: gpt-4o [0.5x]",
+        )
+
+    def test_show_bracket_suffix_false_hides_remarks(self) -> None:
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-flash [0.08x]",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"show_bracket_suffix": False, "show_reasoning_effort": False},
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+        resp = LLMResponse(
+            raw_completion=types.SimpleNamespace(model="model-flash [0.08x]")
+        )
+
+        async def run():
+            await plugin.on_llm_response(event, resp)
+            await plugin.on_decorating_result(event)
+
+        asyncio.run(run())
+        self.assertEqual(
+            result.chain[-1].text,
+            "正文内容\n\n模型: model-flash",
+        )
+
+    def test_legacy_strip_bracket_suffix_fallback(self) -> None:
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-flash [0.08x]",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"strip_bracket_suffix": True, "show_reasoning_effort": False},
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+        resp = LLMResponse(
+            raw_completion=types.SimpleNamespace(model="model-flash")
+        )
+
+        async def run():
+            await plugin.on_llm_response(event, resp)
+            await plugin.on_decorating_result(event)
+
+        asyncio.run(run())
+        self.assertEqual(
+            result.chain[-1].text,
+            "正文内容\n\n模型: model-flash",
+        )
+
+    def test_bracket_and_suffix_commands_toggle_show_bracket_suffix(self) -> None:
+        AstrMessageEvent, _Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        plugin = ModelFooterPlugin(Context(), config={})
+        event = AstrMessageEvent()
+
+        async def collect(gen):
+            return [r async for r in gen]
+
+        asyncio.run(collect(plugin.cmd_bracket(event, "off")))
+        self.assertIs(plugin.config["show_bracket_suffix"], False)
+        asyncio.run(collect(plugin.cmd_suffix(event, "on")))
+        self.assertIs(plugin.config["show_bracket_suffix"], True)
+
+    def test_status_preview_includes_provider_id_bracket_suffix(self) -> None:
+        AstrMessageEvent, _Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "gpt-4o",
+            provider_config={"id": "relay/gpt-4o [0.5x]"},
+        )
+        plugin = ModelFooterPlugin(Context(provider=provider), config={})
+        event = AstrMessageEvent()
+
+        async def collect():
+            return [r async for r in plugin.cmd_status(event)]
+
+        text = asyncio.run(collect())[0].chain[0].text
+        self.assertIn("显示倍率/备注后缀：开启", text)
+        self.assertIn("模型: gpt-4o [0.5x]", text)
+
 
 if __name__ == "__main__":
     unittest.main()

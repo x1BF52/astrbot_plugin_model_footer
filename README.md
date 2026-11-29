@@ -37,7 +37,7 @@
 - **自动换行隔离**：默认在正文与模型信息行之间保留空行（可配置为单换行）。模板里不需要手写 `\n`，插件会统一规范化前导换行，不会与正文挤在同一行。
 - **无上下文污染**：通过 `on_llm_request` / `on_llm_response` 捕获元数据，并在 `on_decorating_result`（`priority=-100`）阶段附加到最终发出消息尾部，不污染 LLM 对话历史。
 - **自动去除来源前缀**：默认开启 `strip_source_prefix`，自动提取 `/` 分隔路径末尾的模型名，隐藏中转渠道或提供商前缀。
-- **倍率备注可控**：`strip_bracket_suffix` 控制是否去除末尾 `[...]` / `【...】` 备注；`preserve_configured_suffix` 可在上游响应名不含备注时把配置名里的备注补回。
+- **倍率备注默认可见且可控**：`show_bracket_suffix`（默认开启）保留末尾 `[...]` / `【...】` 备注，并在上游响应名不含备注时自动从提供商配置（模型名或提供商 ID）补回；关闭则统一隐藏。
 - **连字符显示可控**：`hyphen_mode` 可保留、删除模型名主体里的 `-`，或替换为空格；末尾备注内的连字符不受影响。
 - **强度连接符可自定义**：`effort_connector` 控制模型名与推理强度之间的连接符，留空即紧挨显示；也可通过模板占位符精确控制位置。
 - **推理强度显示（可选）**：开启 `show_reasoning_effort` 后，默认以 `模型: {model}·{reasoning_effort}` 展示；无推理强度信息时自动省略，并清理模板里因此产生的空括号。
@@ -53,25 +53,22 @@
 
 ## 模型名来源与倍率备注
 
-默认 `model_source=auto` 会**优先采用上游响应里的 `model` 字段**，因为它更贴近实际生成回复的模型。但很多中转/聚合服务返回的是规范化后的模型 ID，不含你在 AstrBot 配置里写的倍率或活动备注，例如：
+默认 `model_source=auto` 会**优先采用上游响应里的 `model` 字段**，因为它更贴近实际生成回复的模型。很多中转/聚合服务返回的是规范化后的模型 ID，不含你在 AstrBot 配置里写的倍率或活动备注（如 `[0.08x]`、`【限时】`）。
 
-| 配置名 | 上游响应名 | 默认显示 |
-| --- | --- | --- |
-| `provider/model-free [0x · 限时免费]` | `model-free` | `model-free` |
-| `provider/model-flash [0.08x]` | `model-flash` | `model-flash` |
+插件提供单一开关 `show_bracket_suffix`（**默认开启**）：
 
-这不是插件把备注删掉了，而是响应名本身没有备注。可用以下任一方式保留：
+- **开启（默认）**：保留模型名末尾的 `[...]` / `【...】` 备注；若上游响应名不含备注，会自动从当前提供商配置的模型名或提供商 ID 末尾补回，例如：
+  - 配置名 `provider/model-flash [0.08x]` + 上游响应 `model-flash` → 显示 `model-flash [0.08x]`
+  - 配置名未写备注时不做任何附加，不受影响
+- **关闭**：统一隐藏模型名末尾的 `[...]` / `【...】` 备注。
 
-1. 把 `model_source` 设为 `provider`（优先当前提供商配置名）；
-2. 或开启 `preserve_configured_suffix`（默认关闭）：当采用的响应名不含 `[...]` / `【...】` 而配置名末尾有时，自动补回，例如 `model-flash [0.08x]`。
-
-`strip_bracket_suffix`（默认关闭）则相反：开启后会主动去除末尾备注。两个开关同时开启时，以「去除」为准。
+如需强制始终以本地提供商配置名为准，可将 `model_source` 设为 `provider`。
 
 ## 模型名连字符与强度连接符
 
 ### 连字符三种显示方式
 
-`hyphen_mode` 只作用于**模型名主体**，末尾 `[...]` / `【...】` 备注会先被分离，因此备注里的连字符不会被改写；`preserve_configured_suffix` 后续补回的备注同样保持原样。以 `model-name-1.2-lite` 为例：
+`hyphen_mode` 只作用于**模型名主体**，末尾 `[...]` / `【...】` 备注会先被分离，因此备注里的连字符不会被改写；从配置补回的备注同样保持原样。以 `model-name-1.2-lite` 为例：
 
 | `hyphen_mode` | 显示结果 |
 | --- | --- |
@@ -124,17 +121,16 @@ git clone https://github.com/x1BF52/astrbot_plugin_model_footer.git
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `enabled` | `bool` | `true` | 是否启用回复尾部模型名称显示 |
-| `strip_source_prefix` | `bool` | `true` | 仅显示模型名，去除 `/` 分隔的来源前缀（如 `provider/vendor/model-name` → `model-name`） |
-| `strip_tag_suffix` | `bool` | `false` | 是否去除括号外最后一个 `:` 后的标签后缀（如 `model:tag` → `model`） |
-| `strip_bracket_suffix` | `bool` | `false` | 是否去除末尾 `[...]` 或 `【...】` 倍率/备注后缀 |
-| `preserve_configured_suffix` | `bool` | `false` | 上游响应名不含备注时，是否把配置名末尾的倍率/备注补回 |
-| `hyphen_mode` | `string` | `keep` | `keep`（原样）/ `remove`（删除 `-`）/ `space`（替换为空格），仅作用于模型名主体 |
-| `effort_connector` | `string` | `·` | 模型名与推理强度之间的连接符，留空表示紧挨显示 |
-| `show_reasoning_effort` | `bool` | `true` | 是否显示推理强度（有值时按模板/连接符附加，无值时自动省略） |
-| `blank_line_before_footer` | `bool` | `true` | 模型信息行前空一行；关闭则仅单换行 |
+| `enabled` | `bool` | `true` | 启用回复尾部模型显示 |
 | `footer_template` | `string` | `模型: {model}` | 尾部显示模板，占位符见下表 |
-| `model_source` | `string` | `auto` | `auto`（优先响应元数据）、`provider`（优先当前提供商配置名）、`response`（仅响应元数据） |
+| `blank_line_before_footer` | `bool` | `true` | 模型信息前空一行；关闭则仅单换行 |
+| `show_reasoning_effort` | `bool` | `true` | 显示推理强度（有值时附加，无值时自动省略） |
+| `effort_connector` | `string` | `·` | 模型名与推理强度之间的连接符，留空紧挨显示 |
+| `show_bracket_suffix` | `bool` | `true` | 显示倍率/备注后缀（`[...]` / `【...】`），上游未返回时自动从配置补回；关闭则统一隐藏 |
+| `strip_source_prefix` | `bool` | `true` | 去除 `/` 分隔的来源前缀（如 `provider/vendor/model-name` → `model-name`） |
+| `strip_tag_suffix` | `bool` | `false` | 去除括号外最后一个 `:` 后的标签后缀（如 `qwen2.5:14b` → `qwen2.5`） |
+| `hyphen_mode` | `string` | `keep` | `keep`（保留原样）/ `remove`（直接删除）/ `space`（替换为空格），仅作用于模型名主体 |
+| `model_source` | `string` | `auto` | `auto`（优先上游响应）、`provider`（优先本地配置）、`response`（仅上游响应） |
 | `only_llm_result` | `bool` | `true` | 仅对 LLM 生成的回复生效 |
 
 模板占位符：
@@ -157,8 +153,7 @@ git clone https://github.com/x1BF52/astrbot_plugin_model_footer.git
 | `/modelfooter on` | 管理员 | 开启回复尾部模型名称显示 |
 | `/modelfooter off` | 管理员 | 关闭回复尾部模型名称显示 |
 | `/modelfooter strip on\|off` | 管理员 | 开启/关闭去除来源前缀 |
-| `/modelfooter bracket on\|off` | 管理员 | 开启/关闭去除方括号倍率/备注后缀 |
-| `/modelfooter suffix on\|off` | 管理员 | 开启/关闭保留配置名中的倍率备注 |
+| `/modelfooter bracket on\|off` | 管理员 | 开启/关闭显示倍率/备注后缀（`suffix` 为兼容别名） |
 | `/modelfooter hyphen keep\|remove\|space` | 管理员 | 设置模型名连字符显示方式 |
 | `/modelfooter connector <文本\|none\|space\|"文本">` | 管理员 | 设置模型名与推理强度连接符 |
 | `/modelfooter effort on\|off` | 管理员 | 开启/关闭推理强度显示 |

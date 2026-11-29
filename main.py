@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
@@ -37,7 +38,7 @@ _OFF_VALUES = {"off", "false", "0"}
     PLUGIN_NAME,
     "0x1BF52",
     "在 LLM 回复结束时自动换行附加模型名称，支持来源前缀、连字符、倍率备注与推理强度连接符的自定义显示。",
-    "v1.4.1",
+    "v1.5.0",
     "https://github.com/x1BF52/astrbot_plugin_model_footer",
 )
 class ModelFooterPlugin(Star):
@@ -67,6 +68,18 @@ class ModelFooterPlugin(Star):
         if val is None:
             return default
         return str(val)
+
+    def _should_show_bracket_suffix(self) -> bool:
+        """Resolve whether trailing [...] / 【...】 remarks should be shown.
+
+        Prefers ``show_bracket_suffix`` (default True). Falls back to the legacy
+        ``strip_bracket_suffix`` key if present in older config files.
+        """
+        if "show_bracket_suffix" in self.config:
+            return self._cfg_bool("show_bracket_suffix", True)
+        if "strip_bracket_suffix" in self.config:
+            return not self._cfg_bool("strip_bracket_suffix", False)
+        return True
 
     def _save_config_if_supported(self) -> None:
         save_fn = getattr(self.config, "save_config", None)
@@ -113,6 +126,37 @@ class ModelFooterPlugin(Star):
                 logger.debug(f"[{PLUGIN_NAME}] provider.meta failed: {exc}")
 
         return ""
+
+    @staticmethod
+    def _get_provider_id(provider: Any) -> str:
+        if provider is None:
+            return ""
+
+        meta_fn = getattr(provider, "meta", None)
+        if callable(meta_fn):
+            try:
+                meta = meta_fn()
+                pid = getattr(meta, "id", None)
+                if isinstance(pid, str) and pid.strip():
+                    return pid.strip()
+            except Exception as exc:
+                logger.debug(f"[{PLUGIN_NAME}] provider.meta failed: {exc}")
+
+        provider_config = getattr(provider, "provider_config", None)
+        if isinstance(provider_config, Mapping):
+            pid = provider_config.get("id")
+            if isinstance(pid, str) and pid.strip():
+                return pid.strip()
+
+        return ""
+
+    @classmethod
+    def _get_provider_bracket_suffix(cls, provider: Any) -> str:
+        configured_model = cls._get_provider_model_name(provider)
+        suffix = extract_trailing_bracket_suffix(configured_model)
+        if suffix:
+            return suffix
+        return extract_trailing_bracket_suffix(cls._get_provider_id(provider))
 
     @staticmethod
     def _get_provider_reasoning_effort(provider: Any) -> str:
@@ -213,27 +257,21 @@ class ModelFooterPlugin(Star):
         if not raw_model:
             return
 
-        strip_bracket = self._cfg_bool("strip_bracket_suffix", False)
+        show_bracket = self._should_show_bracket_suffix()
         display_model = normalize_model_name(
             raw_model,
             strip_source_prefix=self._cfg_bool("strip_source_prefix", True),
             strip_tag_suffix=self._cfg_bool("strip_tag_suffix", False),
-            strip_bracket_suffix=strip_bracket,
+            strip_bracket_suffix=not show_bracket,
             hyphen_mode=self._cfg_str("hyphen_mode", "keep"),
         )
         if not display_model:
             return
 
-        # With model_source=auto the upstream often returns a normalized model
-        # id without the configured pricing/remark suffix. Optionally restore it
-        # from the configured model name so "[0.08x]" style remarks stay visible.
-        if (
-            self._cfg_bool("preserve_configured_suffix", False)
-            and not strip_bracket
-            and not extract_trailing_bracket_suffix(display_model)
-        ):
-            configured_model = self._get_provider_model_name(provider)
-            suffix = extract_trailing_bracket_suffix(configured_model)
+        # When upstream returns a normalized model id without remarks, restore
+        # trailing "[0.08x]" / "【限时】" remarks from the provider config.
+        if show_bracket and not extract_trailing_bracket_suffix(display_model):
+            suffix = self._get_provider_bracket_suffix(provider)
             if suffix:
                 display_model = f"{display_model} {suffix}"
 
@@ -326,8 +364,7 @@ class ModelFooterPlugin(Star):
         enabled = self._cfg_bool("enabled", True)
         strip_prefix = self._cfg_bool("strip_source_prefix", True)
         strip_tag = self._cfg_bool("strip_tag_suffix", False)
-        strip_bracket = self._cfg_bool("strip_bracket_suffix", False)
-        preserve_suffix = self._cfg_bool("preserve_configured_suffix", False)
+        show_bracket = self._should_show_bracket_suffix()
         show_effort = self._cfg_bool("show_reasoning_effort", True)
         blank_line = self._cfg_bool("blank_line_before_footer", True)
         source = self._cfg_str("model_source", "auto")
@@ -342,12 +379,20 @@ class ModelFooterPlugin(Star):
                 raw_model,
                 strip_source_prefix=strip_prefix,
                 strip_tag_suffix=strip_tag,
-                strip_bracket_suffix=strip_bracket,
+                strip_bracket_suffix=not show_bracket,
                 hyphen_mode=hyphen_mode,
             )
             if raw_model
             else ""
         )
+        if (
+            display_model
+            and show_bracket
+            and not extract_trailing_bracket_suffix(display_model)
+        ):
+            suffix = self._get_provider_bracket_suffix(provider)
+            if suffix:
+                display_model = f"{display_model} {suffix}"
         provider_effort = self._get_provider_reasoning_effort(provider)
         preview = (
             render_footer(
@@ -363,7 +408,7 @@ class ModelFooterPlugin(Star):
         )
 
         hyphen_labels = {
-            "keep": "原样保留",
+            "keep": "保留原样",
             "remove": "直接删除",
             "space": "替换为空格",
         }
@@ -372,13 +417,12 @@ class ModelFooterPlugin(Star):
             f"- 启用状态：{'开启' if enabled else '关闭'}",
             f"- 去除来源前缀：{'开启' if strip_prefix else '关闭'}",
             f"- 去除冒号标签：{'开启' if strip_tag else '关闭'}",
-            f"- 去除方括号后缀：{'开启' if strip_bracket else '关闭'}",
-            f"- 保留配置倍率备注：{'开启' if preserve_suffix else '关闭'}",
+            f"- 显示倍率/备注后缀：{'开启' if show_bracket else '关闭'}",
             f"- 模型名连字符：{hyphen_mode}（{hyphen_labels[hyphen_mode]}，可选 {' / '.join(HYPHEN_MODES)}）",
             f"- 强度连接符：{connector!r}",
             f"- 显示推理强度：{'开启' if show_effort else '关闭'}",
             f"- 尾部前空一行：{'开启' if blank_line else '关闭'}",
-            f"- 模型来源策略：{source}",
+            f"- 模型名来源：{source}",
             f"- 仅对 LLM 回复生效：{'开启' if only_llm else '关闭'}",
             f"- 显示模板：{template}",
             f"- 当前会话配置模型：{raw_model or '未知'}",
@@ -407,11 +451,6 @@ class ModelFooterPlugin(Star):
             lines.append(
                 "- 注意：当前模板只有 {effort_connector} 而没有强度占位符，"
                 "强度值不会显示；请补上 {reasoning_effort} 或改用 {reasoning_effort_part}"
-            )
-        if source == "auto" and not preserve_suffix and not strip_bracket:
-            lines.append(
-                "- 提示：auto 模式优先采用上游响应模型名；若上游返回规范化名称，"
-                "配置里的倍率备注需开启「保留配置倍率备注」才会显示"
             )
         yield event.plain_result("\n".join(lines))
 
@@ -460,26 +499,26 @@ class ModelFooterPlugin(Star):
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("bracket")
     async def cmd_bracket(self, event: AstrMessageEvent, mode: str = ""):
-        """设置是否去除方括号倍率/备注后缀：/modelfooter bracket on|off"""
+        """设置是否显示倍率/备注后缀：/modelfooter bracket on|off"""
         yield self._toggle_config(
             event,
             mode,
-            "strip_bracket_suffix",
-            "已开启去除方括号倍率/备注后缀。",
-            "已关闭去除方括号倍率/备注后缀（保留原标注）。",
+            "show_bracket_suffix",
+            "已开启显示倍率/备注后缀（上游未返回时自动从配置补回）。",
+            "已关闭显示倍率/备注后缀（统一隐藏末尾方括号备注）。",
             "用法：/modelfooter bracket on 或 /modelfooter bracket off",
         )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("suffix")
     async def cmd_suffix(self, event: AstrMessageEvent, mode: str = ""):
-        """设置是否保留配置名中的倍率备注：/modelfooter suffix on|off"""
+        """设置是否显示倍率/备注后缀（bracket 的别名）：/modelfooter suffix on|off"""
         yield self._toggle_config(
             event,
             mode,
-            "preserve_configured_suffix",
-            "已开启保留配置倍率备注（上游响应名不含备注时自动补回）。",
-            "已关闭保留配置倍率备注（沿用上游响应名）。",
+            "show_bracket_suffix",
+            "已开启显示倍率/备注后缀（上游未返回时自动从配置补回）。",
+            "已关闭显示倍率/备注后缀（统一隐藏末尾方括号备注）。",
             "用法：/modelfooter suffix on 或 /modelfooter suffix off",
         )
 
