@@ -1,0 +1,47 @@
+{
+  "enabled": {
+    "type": "bool",
+    "description": "是否启用回复尾部模型名称显示",
+    "default": true
+  },
+  "strip_source_prefix": {
+    "type": "bool",
+    "description": "仅显示模型名（去除来源/渠道前缀）",
+    "default": true,
+    "hint": "开启后会自动去除路径中的来源前缀，例如 mp/ai-studio/gemini-4-hydrogen 仅显示 gemini-4-hydrogen"
+  },
+  "strip_tag_suffix": {
+    "type": "bool",
+    "description": "去除冒号后的模型标签后缀",
+    "default": false,
+    "hint": "关闭时保留如 qwen2.5:14b；开启后会去除冒号及之后内容（如 qwen2.5:14b -> qwen2.5）"
+  },
+  "footer_template": {
+    "type": "string",
+    "description": "尾部显示模板",
+    "default": "\n\nModel: {model}",
+    "hint": "支持变量 {model}（处理后的模型名）和 {raw_model}（原始完整模型名），支持 \\n 换行"
+  },
+  "model_source": {
+    "type": "string",
+    "description": "模型名称获取策略",
+    "default": "auto",
+    "options": [
+      "auto",
+      "provider",
+      "response"
+    ],
+    "labels": [
+      "自动（优先响应元数据，回退到当前提供商）",
+      "优先当前提供商配置",
+      "仅使用响应元数据"
+    ],
+    "hint": "推荐使用自动模式，可兼顾中转/聚合渠道与本地/官方接口"
+  },
+  "only_llm_result": {
+    "type": "bool",
+    "description": "仅对 LLM 生成的回复生效",
+    "default": true,
+    "hint": "开启后不会给普通指令回复附加模型名称"
+  }
+}
