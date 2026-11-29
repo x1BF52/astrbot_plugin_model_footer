@@ -8,6 +8,22 @@ from typing import Any
 # model name, e.g. "model [0.5x] 【限时】".
 _TRAILING_BRACKET_RE = re.compile(r"(?:\s*(?:\[[^\]]*\]|【[^】]*】))+\s*$")
 
+# Placeholders that belong to the reasoning-effort part of the footer.
+_EFFORT_MODEL_PLACEHOLDER = "{model}"
+_EFFORT_RAW_PLACEHOLDER = "{raw_model}"
+_EFFORT_PLACEHOLDER = "{reasoning_effort}"
+_EFFORT_PART_PLACEHOLDER = "{reasoning_effort_part}"
+_EFFORT_CONNECTOR_PLACEHOLDER = "{effort_connector}"
+
+_PH = r"\{(?:reasoning_effort|reasoning_effort_part|effort_connector)\}"
+# Matches wrapper groups that contain nothing but effort placeholders, so an
+# empty effort does not leave behind things like "模型: x ()" or "模型: x []".
+_EFFORT_WRAPPER_RE = re.compile(
+    r"\s*(?:\(\s*(?:" + _PH + r"\s*)+\)"
+    r"|\[\s*(?:" + _PH + r"\s*)+\]"
+    r"|【\s*(?:" + _PH + r"\s*)+】)"
+)
+
 
 def _clean_non_empty_str(value: Any) -> str:
     if isinstance(value, str):
@@ -186,12 +202,71 @@ def extract_trailing_bracket_suffix(text: str) -> str:
     return match.group(0).strip()
 
 
+HYPHEN_MODES = ("keep", "remove", "space")
+
+_HYPHEN_MODE_ALIASES = {
+    "keep": "keep",
+    "show": "keep",
+    "on": "keep",
+    "原样": "keep",
+    "保留": "keep",
+    "remove": "remove",
+    "strip": "remove",
+    "hide": "remove",
+    "off": "remove",
+    "去除": "remove",
+    "删除": "remove",
+    "space": "space",
+    "blank": "space",
+    "replace": "space",
+    "空格": "space",
+    "替换": "space",
+}
+
+
+def parse_hyphen_mode(value: Any) -> str | None:
+    """Strictly parse a hyphen mode; return ``None`` for unknown values."""
+    text = _clean_non_empty_str(value).lower()
+    return _HYPHEN_MODE_ALIASES.get(text)
+
+
+def normalize_hyphen_mode(value: Any) -> str:
+    """Coerce a config/command value into one of ``HYPHEN_MODES``."""
+    return parse_hyphen_mode(value) or "keep"
+
+
+def apply_hyphen_mode(model: str, mode: str = "keep") -> str:
+    """Apply the hyphen display mode to the model name body only.
+
+    Trailing ``[...]`` / ``【...】`` remarks are split off first, so a hyphen
+    inside a remark is never rewritten and ``preserve_configured_suffix`` can
+    safely append an untouched remark later.
+    """
+    name = _clean_non_empty_str(model)
+    normalized = normalize_hyphen_mode(mode)
+    if not name or normalized == "keep":
+        return name
+
+    suffix = extract_trailing_bracket_suffix(name)
+    body = name[: len(name) - len(suffix)].rstrip() if suffix else name
+    if normalized == "remove":
+        body = body.replace("-", "")
+    else:  # "space"
+        body = re.sub(r"\s*-\s*", " ", body)
+        body = re.sub(r"\s{2,}", " ", body)
+    result = body.strip()
+    if suffix:
+        result = f"{result} {suffix}" if result else suffix
+    return result
+
+
 def normalize_model_name(
     raw_model: str,
     *,
     strip_source_prefix: bool = True,
     strip_tag_suffix: bool = False,
     strip_bracket_suffix: bool = False,
+    hyphen_mode: str = "keep",
 ) -> str:
     """Normalize a raw model identifier for display.
 
@@ -206,6 +281,10 @@ def normalize_model_name(
           -> ``"qwen2.5"``
         - ``"provider/model-name [0.5x]"`` with ``strip_bracket_suffix=True``
           -> ``"model-name"``
+        - ``"provider/model-name-flash"`` with ``hyphen_mode="remove"``
+          -> ``"modelnameflash"``
+        - ``"provider/model-name-flash"`` with ``hyphen_mode="space"``
+          -> ``"model name flash"``
     """
     name = _clean_non_empty_str(raw_model)
     if not name:
@@ -232,7 +311,7 @@ def normalize_model_name(
             if base_name:
                 name = base_name
 
-    return name
+    return apply_hyphen_mode(name, hyphen_mode)
 
 
 def render_footer(
@@ -242,13 +321,22 @@ def render_footer(
     raw_model: str,
     reasoning_effort: str = "",
     blank_line_before_footer: bool = True,
+    effort_connector: str = "·",
 ) -> str:
     """Render the footer line with guaranteed, configurable newline separation.
 
     ``reasoning_effort`` is already gated by the caller: pass an empty string
-    when effort display is disabled. When the template does not contain
-    ``{reasoning_effort}`` and a non-empty effort is given, ``·{effort}`` is
-    appended automatically.
+    when effort display is disabled.
+
+    Effort placeholders:
+      - ``{reasoning_effort}``: bare effort value (e.g. ``high``).
+      - ``{effort_connector}``: the configured connector.
+      - ``{reasoning_effort_part}``: connector + effort (e.g. ``·high``).
+
+    If none of them appear in the template, ``{reasoning_effort_part}`` is
+    appended automatically. An explicit template always wins over
+    ``effort_connector``: writing ``模型: {model} - {reasoning_effort}``
+    hardcodes the connector, so the config switch has no effect there.
 
     Leading newlines in the template are normalized so the
     ``blank_line_before_footer`` switch is always respected.
@@ -256,20 +344,42 @@ def render_footer(
     if not template:
         return ""
 
-    resolved = template.replace("\\n", "\n")
-    effort_text = reasoning_effort.strip()
-    has_effort_placeholder = "{reasoning_effort}" in resolved
+    resolved = template.replace("\\n", "\n").replace("\r\n", "\n")
+    effort_text = (reasoning_effort or "").strip()
+    connector = effort_connector if isinstance(effort_connector, str) else "·"
+    effort_part = f"{connector}{effort_text}" if effort_text else ""
 
-    rendered = (
-        resolved.replace("{model}", model)
-        .replace("{raw_model}", raw_model)
-        .replace("{reasoning_effort}", effort_text)
+    has_explicit_effort = any(
+        placeholder in resolved
+        for placeholder in (
+            _EFFORT_PLACEHOLDER,
+            _EFFORT_PART_PLACEHOLDER,
+            _EFFORT_CONNECTOR_PLACEHOLDER,
+        )
     )
 
-    if effort_text and not has_effort_placeholder:
-        rendered = f"{rendered}·{effort_text}"
+    if effort_text:
+        rendered = (
+            resolved.replace(_EFFORT_PART_PLACEHOLDER, effort_part)
+            .replace(_EFFORT_CONNECTOR_PLACEHOLDER, connector)
+            .replace(_EFFORT_PLACEHOLDER, effort_text)
+            .replace(_EFFORT_MODEL_PLACEHOLDER, model)
+            .replace(_EFFORT_RAW_PLACEHOLDER, raw_model)
+        )
+        if not has_explicit_effort:
+            rendered = f"{rendered}{effort_part}"
+    else:
+        # Avoid leftovers such as "模型: x ()" when effort is hidden.
+        cleaned = _EFFORT_WRAPPER_RE.sub("", resolved)
+        rendered = (
+            cleaned.replace(_EFFORT_PART_PLACEHOLDER, "")
+            .replace(_EFFORT_CONNECTOR_PLACEHOLDER, "")
+            .replace(_EFFORT_PLACEHOLDER, "")
+            .replace(_EFFORT_MODEL_PLACEHOLDER, model)
+            .replace(_EFFORT_RAW_PLACEHOLDER, raw_model)
+        )
 
-    body = rendered.lstrip("\n")
+    body = rendered.lstrip("\n").rstrip()
     if not body.strip():
         return ""
 

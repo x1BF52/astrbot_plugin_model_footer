@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.4.0
+
+- 新增 `hyphen_mode`（`keep` / `remove` / `space`，默认 `keep`）：控制模型名主体中连字符 `-` 的显示，可原样保留、直接删除或替换为空格。实现上先分离末尾 `[...]` / `【...】` 备注，只改写主体，因此备注内的连字符、`preserve_configured_suffix` 补回的备注以及 `{raw_model}` 都不受影响。新增指令 `/modelfooter hyphen keep|remove|space`。
+- 新增 `effort_connector`（默认 `·`）：自定义模型名与推理强度之间的连接符，留空即紧挨显示。新增指令 `/modelfooter connector <文本|none|space|"文本">`，支持引号包裹以保留前后空格。
+- 与 `footer_template` 合并：新增 `{effort_connector}` 与 `{reasoning_effort_part}`（连接符 + 强度）两个占位符；模板含任一强度占位符时按模板位置渲染且不再自动追加，避免强度重复。消除了「默认追加的 `·` 硬编码、模板又写死连接符」造成的配置语义冲突；`/modelfooter status` 会检测并提示「模板写死连接符导致配置不生效」的情况。
+- 修复关闭强度显示时模板留下空包装的问题：自动清理仅含强度占位符的 `()` / `[]` / `【】`，并去掉尾部多余空白。
+- 统一 `render_footer()` 的占位符解析（新增 `\r\n` 归一化、连接符类型防护），`cmd_status` 预览同步反映连字符与连接符配置。
+- 补充连字符三态、备注豁免、占位符优先级、空包装清理、命令注册与端到端渲染测试。
+
 ## v1.3.0
 
 - 新增 `preserve_configured_suffix`（默认关闭）与管理指令 `/modelfooter suffix on|off`：当 `auto` / `response` 模式采用的上游响应名不含倍率备注时，可自动把配置名末尾的 `[...]` / `【...】` 备注补回显示名。这修正了「上游返回规范化模型名导致配置里的倍率备注看起来被删除」的根因。

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
@@ -9,11 +10,14 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, register
 
 from .model_name_utils import (
+    HYPHEN_MODES,
     extract_model_from_raw_completion,
     extract_reasoning_effort_from_provider_config,
     extract_reasoning_effort_from_raw_completion,
     extract_trailing_bracket_suffix,
+    normalize_hyphen_mode,
     normalize_model_name,
+    parse_hyphen_mode,
     render_footer,
 )
 
@@ -32,8 +36,8 @@ _OFF_VALUES = {"off", "false", "0"}
 @register(
     PLUGIN_NAME,
     "0x1BF52",
-    "在 LLM 回复结束时自动换行附加模型名称，支持去除来源前缀、倍率备注与可选显示推理强度。",
-    "v1.3.0",
+    "在 LLM 回复结束时自动换行附加模型名称，支持来源前缀、连字符、倍率备注与推理强度连接符的自定义显示。",
+    "v1.4.0",
     "https://github.com/x1BF52/astrbot_plugin_model_footer",
 )
 class ModelFooterPlugin(Star):
@@ -209,6 +213,7 @@ class ModelFooterPlugin(Star):
             strip_source_prefix=self._cfg_bool("strip_source_prefix", True),
             strip_tag_suffix=self._cfg_bool("strip_tag_suffix", False),
             strip_bracket_suffix=strip_bracket,
+            hyphen_mode=self._cfg_str("hyphen_mode", "keep"),
         )
         if not display_model:
             return
@@ -239,6 +244,7 @@ class ModelFooterPlugin(Star):
             raw_model=raw_model,
             reasoning_effort=reasoning_effort,
             blank_line_before_footer=self._cfg_bool("blank_line_before_footer", True),
+            effort_connector=self._cfg_str("effort_connector", "·"),
         )
         if not footer:
             return
@@ -272,6 +278,27 @@ class ModelFooterPlugin(Star):
         else:
             yield event.plain_result(usage)
 
+    @staticmethod
+    def _extract_command_tail(event: AstrMessageEvent, fallback: str) -> str:
+        """Get the raw text after ``/modelfooter connector`` (keeps spaces)."""
+        getter = getattr(event, "get_message_str", None)
+        raw = ""
+        if callable(getter):
+            try:
+                raw = getter() or ""
+            except Exception:
+                raw = ""
+        if not raw:
+            raw = getattr(event, "message_str", "") or ""
+        match = re.search(
+            r"/?modelfooter\s+connector\s*(.*)$",
+            raw,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if match is None:
+            return fallback
+        return match.group(1).strip("\r\n").lstrip()
+
     @filter.command_group("modelfooter")
     def modelfooter(self) -> None:
         """回复尾部模型名称显示管理命令组"""
@@ -290,6 +317,8 @@ class ModelFooterPlugin(Star):
         source = self._cfg_str("model_source", "auto")
         only_llm = self._cfg_bool("only_llm_result", True)
         template = self._cfg_str("footer_template", "模型: {model}")
+        hyphen_mode = normalize_hyphen_mode(self._cfg_str("hyphen_mode", "keep"))
+        connector = self._cfg_str("effort_connector", "·")
 
         raw_model = self._get_provider_model_name(provider)
         display_model = (
@@ -298,6 +327,7 @@ class ModelFooterPlugin(Star):
                 strip_source_prefix=strip_prefix,
                 strip_tag_suffix=strip_tag,
                 strip_bracket_suffix=strip_bracket,
+                hyphen_mode=hyphen_mode,
             )
             if raw_model
             else ""
@@ -310,11 +340,17 @@ class ModelFooterPlugin(Star):
                 raw_model=raw_model,
                 reasoning_effort=provider_effort if show_effort else "",
                 blank_line_before_footer=blank_line,
+                effort_connector=connector,
             ).lstrip("\n")
             if display_model
             else "（当前会话未配置模型）"
         )
 
+        hyphen_labels = {
+            "keep": "原样保留",
+            "remove": "直接删除",
+            "space": "替换为空格",
+        }
         lines = [
             "Model Footer 当前状态：",
             f"- 启用状态：{'开启' if enabled else '关闭'}",
@@ -322,6 +358,8 @@ class ModelFooterPlugin(Star):
             f"- 去除冒号标签：{'开启' if strip_tag else '关闭'}",
             f"- 去除方括号后缀：{'开启' if strip_bracket else '关闭'}",
             f"- 保留配置倍率备注：{'开启' if preserve_suffix else '关闭'}",
+            f"- 模型名连字符：{hyphen_mode}（{hyphen_labels[hyphen_mode]}，可选 {' / '.join(HYPHEN_MODES)}）",
+            f"- 强度连接符：{connector!r}",
             f"- 显示推理强度：{'开启' if show_effort else '关闭'}",
             f"- 尾部前空一行：{'开启' if blank_line else '关闭'}",
             f"- 模型来源策略：{source}",
@@ -331,6 +369,29 @@ class ModelFooterPlugin(Star):
             f"- 当前本地推理强度配置：{provider_effort or '未配置'}",
             f"- 当前会话显示预览：{preview}",
         ]
+        # A template that hardcodes its own connector silently ignores the
+        # effort_connector switch; surface that instead of confusing users.
+        hardcoded_connector = (
+            "{reasoning_effort}" in template
+            and "{effort_connector}" not in template
+            and "{reasoning_effort_part}" not in template
+        )
+        if hardcoded_connector and show_effort:
+            lines.append(
+                "- 注意：当前模板写死了强度连接符，强度连接符配置不会生效；"
+                "如需可配置请改用 {reasoning_effort_part} 或 "
+                "{effort_connector}{reasoning_effort}"
+            )
+        connector_without_effort = (
+            "{effort_connector}" in template
+            and "{reasoning_effort}" not in template
+            and "{reasoning_effort_part}" not in template
+        )
+        if connector_without_effort and show_effort:
+            lines.append(
+                "- 注意：当前模板只有 {effort_connector} 而没有强度占位符，"
+                "强度值不会显示；请补上 {reasoning_effort} 或改用 {reasoning_effort_part}"
+            )
         if source == "auto":
             lines.append(
                 "- 提示：auto 模式优先采用上游响应模型名；若上游返回规范化名称，"
@@ -421,3 +482,50 @@ class ModelFooterPlugin(Star):
             "用法：/modelfooter suffix on 或 /modelfooter suffix off",
         ):
             yield reply
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @modelfooter.command("hyphen")
+    async def cmd_hyphen(self, event: AstrMessageEvent, mode: str = ""):
+        """设置模型名连字符显示方式：/modelfooter hyphen keep|remove|space"""
+        parsed = parse_hyphen_mode(mode)
+        if parsed is None:
+            yield event.plain_result(
+                "用法：/modelfooter hyphen " + "|".join(HYPHEN_MODES) + "\n"
+                "keep=原样保留连字符；remove=直接删除；space=替换为空格。"
+                "末尾 [...] / 【...】 备注不受影响"
+            )
+            return
+        self.config["hyphen_mode"] = parsed
+        self._save_config_if_supported()
+        labels = {
+            "keep": "原样保留连字符",
+            "remove": "直接删除连字符",
+            "space": "把连字符替换为空格",
+        }
+        yield event.plain_result(f"已设置模型名连字符显示方式：{parsed}（{labels[parsed]}）。")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @modelfooter.command("connector")
+    async def cmd_connector(self, event: AstrMessageEvent, connector: str = ""):
+        """设置模型名与推理强度之间的连接符：/modelfooter connector <文本|none|space>"""
+        value = self._extract_command_tail(event, connector)
+        lowered = value.strip().lower()
+        if not lowered:
+            yield event.plain_result(
+                "用法：/modelfooter connector <连接符|none|space|\"文本\">\n"
+                "none=不显示连接符；space=单个空格；引号包裹可保留前后空格。"
+                "若模板写死了连接符，则以模板为准"
+            )
+            return
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("\"", "'"):
+            value = value[1:-1]
+        elif lowered in {"none", "off", "empty", "空"}:
+            value = ""
+        elif lowered in {"space", "blank", "空格"}:
+            value = " "
+        elif lowered == "dot":
+            value = "·"
+        self.config["effort_connector"] = value
+        self._save_config_if_supported()
+        hint = "（空，模型名与强度紧挨显示）" if not value else ""
+        yield event.plain_result(f"已设置强度连接符：{value!r}{hint}")

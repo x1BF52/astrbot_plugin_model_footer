@@ -28,11 +28,33 @@
     "default": false,
     "hint": "默认关闭。开启后，若 auto/response 模式采用的上游响应名不含方括号备注，而当前提供商配置名末尾带有 [...] 或 【...】，会自动把该备注补回显示名。与「去除方括号后缀」同时开启时，以去除为准"
   },
+  "hyphen_mode": {
+    "type": "string",
+    "description": "模型名中连字符 - 的显示方式",
+    "default": "keep",
+    "options": [
+      "keep",
+      "remove",
+      "space"
+    ],
+    "labels": [
+      "保留（原样显示）",
+      "去除（直接删除）",
+      "替换为空格"
+    ],
+    "hint": "仅作用于模型名主体，末尾 [...] / 【...】 备注里的连字符不受影响。例如 model-name-flash 在「去除」下显示为 modelnameflash，在「替换为空格」下显示为 model name flash；也可用 /modelfooter hyphen keep|remove|space 调整"
+  },
+  "effort_connector": {
+    "type": "string",
+    "description": "模型名与推理强度之间的连接符",
+    "default": "·",
+    "hint": "留空表示不显示连接符（紧挨显示）；支持任意文本或空格。仅影响自动追加，以及模板中的 {reasoning_effort_part} / {effort_connector}。若模板里写死了连接符（如 模型: {model} - {reasoning_effort}），则以模板为准，此配置不生效；/modelfooter status 会给出提示"
+  },
   "show_reasoning_effort": {
     "type": "bool",
     "description": "显示推理强度（reasoning effort）",
     "default": true,
-    "hint": "优先读取响应元数据中的推理强度（如 Responses API），无返回时回退读取本地提供商配置；若未配置或无法获取则自动省略。注：多数接口不回传云端实际路由/降级后的强度，仅可反映本地请求配置"
+    "hint": "优先读取响应元数据中的推理强度（如 Responses API），无返回时回退读取本地提供商配置；若未配置或无法获取则自动省略。关闭时模板中的强度占位符会被清空，并清理因此产生的空括号。注：多数接口不回传云端实际路由/降级后的强度，仅可反映本地请求配置"
   },
   "blank_line_before_footer": {
     "type": "bool",
@@ -44,7 +66,7 @@
     "type": "string",
     "description": "尾部显示模板",
     "default": "模型: {model}",
-    "hint": "支持 {model}（处理后的模型名）、{raw_model}（采用的原始模型名）、{reasoning_effort}（推理强度）。未写 {reasoning_effort} 且开启推理强度显示时，会自动以 ·推理强度 形式追加；插件会保证另起一行，无需手写换行"
+    "hint": "支持 {model}（处理后的模型名）、{raw_model}（采用的原始模型名）、{reasoning_effort}（强度值）、{effort_connector}（连接符）、{reasoning_effort_part}（连接符+强度，如 ·high）。模板未写任何强度占位符且开启强度显示时，会自动在末尾追加 {reasoning_effort_part}；写了占位符则以模板位置为准，不再追加。插件会保证另起一行，无需手写换行"
   },
   "model_source": {
     "type": "string",

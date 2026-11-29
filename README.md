@@ -1,6 +1,6 @@
 # astrbot_plugin_model_footer
 
-一个轻量、规范的 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 插件：在 LLM 回复结束时自动另起一行附加当前回复使用的模型名称，默认**仅显示模型名并去除来源/渠道前缀**，并支持可选显示**推理强度（reasoning effort）**与**倍率备注**。
+一个轻量、规范的 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 插件：在 LLM 回复结束时自动另起一行附加当前回复使用的模型名称，默认**仅显示模型名并去除来源/渠道前缀**，并支持可选显示**推理强度（reasoning effort）**、**倍率备注**，以及自定义**模型名连字符**与**模型名 / 推理强度连接符**。
 
 显示效果示例：
 
@@ -18,6 +18,14 @@
 模型: model-name
 ```
 
+连接符可自定义，例如把 `·` 换成 ` / `：
+
+```text
+这是大模型的回复正文内容。
+
+模型: model-name / high
+```
+
 路径前缀清洗示例：
 
 - `provider/vendor/model-name` → `model-name`
@@ -30,7 +38,9 @@
 - **无上下文污染**：通过 `on_llm_request` / `on_llm_response` 捕获元数据，并在 `on_decorating_result`（`priority=-100`）阶段附加到最终发出消息尾部，不污染 LLM 对话历史。
 - **自动去除来源前缀**：默认开启 `strip_source_prefix`，自动提取 `/` 分隔路径末尾的模型名，隐藏中转渠道或提供商前缀。
 - **倍率备注可控**：`strip_bracket_suffix` 控制是否去除末尾 `[...]` / `【...】` 备注；`preserve_configured_suffix` 可在上游响应名不含备注时把配置名里的备注补回。
-- **推理强度显示（可选）**：开启 `show_reasoning_effort` 后，默认以 `模型: {model}·{reasoning_effort}` 展示；无推理强度信息时自动省略 `·...`。
+- **连字符显示可控**：`hyphen_mode` 可保留、删除模型名主体里的 `-`，或替换为空格；末尾备注内的连字符不受影响。
+- **强度连接符可自定义**：`effort_connector` 控制模型名与推理强度之间的连接符，留空即紧挨显示；也可通过模板占位符精确控制位置。
+- **推理强度显示（可选）**：开启 `show_reasoning_effort` 后，默认以 `模型: {model}·{reasoning_effort}` 展示；无推理强度信息时自动省略，并清理模板里因此产生的空括号。
 - **仅作用于 LLM 回复**：默认通过 `result.is_llm_result()` 过滤，并显式跳过流式输出，不会给普通指令回复附加模型名。
 - **零第三方依赖**：纯 Python 标准库 + AstrBot 运行时 API。
 
@@ -56,6 +66,37 @@
 2. 或开启 `preserve_configured_suffix`（默认关闭）：当采用的响应名不含 `[...]` / `【...】` 而配置名末尾有时，自动补回，例如 `model-flash [0.08x]`。
 
 `strip_bracket_suffix`（默认关闭）则相反：开启后会主动去除末尾备注。两个开关同时开启时，以「去除」为准。
+
+## 模型名连字符与强度连接符
+
+### 连字符三种显示方式
+
+`hyphen_mode` 只作用于**模型名主体**，末尾 `[...]` / `【...】` 备注会先被分离，因此备注里的连字符不会被改写；`preserve_configured_suffix` 后续补回的备注同样保持原样。以 `model-name-1.2-lite` 为例：
+
+| `hyphen_mode` | 显示结果 |
+| --- | --- |
+| `keep`（默认） | `model-name-1.2-lite` |
+| `remove` | `modelname1.2lite` |
+| `space` | `model name 1.2 lite` |
+
+可在 WebUI 配置，也可用 `/modelfooter hyphen keep|remove|space` 调整。带备注时：`model-name-flash [0.08x]` 在 `remove` 下显示为 `modelnameflash [0.08x]`。
+
+### 连接符配置与模板合并
+
+`effort_connector` 默认 `·`，可设为任意文本（含空格），留空表示模型名与强度紧挨显示。可用 `/modelfooter connector <连接符|none|space|"文本">` 修改；`none` = 空、`space` = 单个空格，引号包裹可保留前后空格。
+
+它和 `footer_template` 的关系（**已做合并，不再是两套逻辑**）：
+
+| 模板写法 | 效果（连接符 `·`，强度 `high`） | `effort_connector` 是否生效 |
+| --- | --- | --- |
+| `模型: {model}`（默认） | `模型: model-name·high` | ✅ 自动追加 |
+| `模型: {model}{reasoning_effort_part}` | `模型: model-name·high` | ✅ 位置可控 |
+| `模型: {model}{effort_connector}{reasoning_effort}` | `模型: model-name·high` | ✅ 位置可控 |
+| `模型: {model} - {reasoning_effort}` | `模型: model-name - high` | ❌ 模板写死了 `-` |
+
+**冲突点**：最后一种写法里连接符是模板硬编码的，改 `effort_connector` 不会生效；模板里一旦出现任何强度占位符，插件就按模板位置渲染、不再自动追加，避免重复出现强度。若想让连接符可配置，请改用 `{reasoning_effort_part}` 或 `{effort_connector}{reasoning_effort}`。`/modelfooter status` 会检测这种写法并给出提示。
+
+关闭 `show_reasoning_effort`（或本轮没有强度值）时，所有强度占位符会被清空，仅含占位符的空包装（如 `({reasoning_effort})`、`[{reasoning_effort_part}]`）也会一并清理，不会留下 `模型: model-name ()` 这种残留。
 
 ## 安装方式
 
@@ -88,33 +129,45 @@ git clone https://github.com/x1BF52/astrbot_plugin_model_footer.git
 | `strip_tag_suffix` | `bool` | `false` | 是否去除括号外最后一个 `:` 后的标签后缀（如 `model:tag` → `model`） |
 | `strip_bracket_suffix` | `bool` | `false` | 是否去除末尾 `[...]` 或 `【...】` 倍率/备注后缀 |
 | `preserve_configured_suffix` | `bool` | `false` | 上游响应名不含备注时，是否把配置名末尾的倍率/备注补回 |
-| `show_reasoning_effort` | `bool` | `true` | 是否显示推理强度（有值时自动以 `·推理强度` 附加，无值时自动省略） |
+| `hyphen_mode` | `string` | `keep` | `keep`（原样）/ `remove`（删除 `-`）/ `space`（替换为空格），仅作用于模型名主体 |
+| `effort_connector` | `string` | `·` | 模型名与推理强度之间的连接符，留空表示紧挨显示 |
+| `show_reasoning_effort` | `bool` | `true` | 是否显示推理强度（有值时按模板/连接符附加，无值时自动省略） |
 | `blank_line_before_footer` | `bool` | `true` | 模型信息行前空一行；关闭则仅单换行 |
-| `footer_template` | `string` | `模型: {model}` | 尾部显示模板，支持 `{model}`、`{raw_model}`、`{reasoning_effort}` |
+| `footer_template` | `string` | `模型: {model}` | 尾部显示模板，占位符见下表 |
 | `model_source` | `string` | `auto` | `auto`（优先响应元数据）、`provider`（优先当前提供商配置名）、`response`（仅响应元数据） |
 | `only_llm_result` | `bool` | `true` | 仅对 LLM 生成的回复生效 |
 
-模板变量说明：
+模板占位符：
 
-- `{model}`：处理后的显示名（受上述清洗/保留开关影响）。
-- `{raw_model}`：本次采用的原始模型名（可能是上游响应名，也可能是配置名）。
-- `{reasoning_effort}`：推理强度；若模板未写该变量且开启显示，会自动追加 `·强度`。
+| 占位符 | 含义 |
+| --- | --- |
+| `{model}` | 处理后的显示名（受来源前缀、标签、备注、连字符等开关影响） |
+| `{raw_model}` | 本次采用的原始模型名（可能是上游响应名，也可能是配置名，**不做连字符处理**） |
+| `{reasoning_effort}` | 推理强度值本身（`high` 等），不含连接符 |
+| `{effort_connector}` | 配置的 `effort_connector` 值 |
+| `{reasoning_effort_part}` | 连接符 + 强度（如 `·high`），无强度时为空 |
+
+模板未写任何强度占位符且开启强度显示时，会在末尾自动追加 `{reasoning_effort_part}`；写了则以模板位置为准，不再追加。
 
 ## 指令说明
 
 | 指令 | 权限 | 说明 |
 | --- | --- | --- |
-| `/modelfooter status` | 所有人 | 查看当前配置、本地推理强度配置及显示预览 |
+| `/modelfooter status` | 所有人 | 查看当前配置、本地推理强度配置及显示预览（含冲突提示） |
 | `/modelfooter on` | 管理员 | 开启回复尾部模型名称显示 |
 | `/modelfooter off` | 管理员 | 关闭回复尾部模型名称显示 |
 | `/modelfooter strip on\|off` | 管理员 | 开启/关闭去除来源前缀 |
 | `/modelfooter bracket on\|off` | 管理员 | 开启/关闭去除方括号倍率/备注后缀 |
 | `/modelfooter suffix on\|off` | 管理员 | 开启/关闭保留配置名中的倍率备注 |
+| `/modelfooter hyphen keep\|remove\|space` | 管理员 | 设置模型名连字符显示方式 |
+| `/modelfooter connector <文本\|none\|space\|"文本">` | 管理员 | 设置模型名与推理强度连接符 |
 | `/modelfooter effort on\|off` | 管理员 | 开启/关闭推理强度显示 |
 
 ## 注意事项
 
 - 若在 AstrBot 中开启了**流式输出（Streaming）**，AstrBot 的 `on_decorating_result` 钩子无法修改已流式发出的消息片段，这是框架本身的机制限制；插件已显式跳过 `STREAMING_RESULT` / `STREAMING_FINISH`，不会做无效装饰。
+- `hyphen_mode` 只改写显示用的 `{model}`，`{raw_model}` 始终保持原样，方便排查上游返回名。
+- 如果模板里额外写了说明文字包围强度占位符（如 `(强度: {reasoning_effort})`），关闭强度显示后括号内的文字仍会保留；需要完全消失时请改用 `{reasoning_effort_part}` 且不带额外文字。
 
 ## 开发与测试
 

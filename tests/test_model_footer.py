@@ -12,11 +12,15 @@ if str(ROOT_DIR.parent) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR.parent))
 
 from astrbot_plugin_model_footer.model_name_utils import (
+    HYPHEN_MODES,
+    apply_hyphen_mode,
     extract_model_from_raw_completion,
     extract_reasoning_effort_from_provider_config,
     extract_reasoning_effort_from_raw_completion,
     extract_trailing_bracket_suffix,
+    normalize_hyphen_mode,
     normalize_model_name,
+    parse_hyphen_mode,
     render_footer,
 )
 
@@ -426,6 +430,150 @@ class TestModelNameUtils(unittest.TestCase):
             "",
         )
 
+    def test_hyphen_mode_parsing(self) -> None:
+        self.assertEqual(HYPHEN_MODES, ("keep", "remove", "space"))
+        self.assertEqual(normalize_hyphen_mode("keep"), "keep")
+        self.assertEqual(normalize_hyphen_mode("REMOVE"), "remove")
+        self.assertEqual(normalize_hyphen_mode("空格"), "space")
+        self.assertEqual(normalize_hyphen_mode("unknown"), "keep")
+        self.assertIsNone(parse_hyphen_mode("unknown"))
+        self.assertEqual(parse_hyphen_mode("space"), "space")
+
+    def test_apply_hyphen_mode_three_states(self) -> None:
+        raw = "provider/model-name-1.2-lite"
+        self.assertEqual(apply_hyphen_mode(raw, "keep"), raw)
+        self.assertEqual(apply_hyphen_mode(raw, "remove"), "provider/modelname1.2lite")
+        self.assertEqual(
+            apply_hyphen_mode(raw, "space"), "provider/model name 1.2 lite"
+        )
+        self.assertEqual(apply_hyphen_mode("", "remove"), "")
+
+    def test_apply_hyphen_mode_keeps_remarks_intact(self) -> None:
+        self.assertEqual(
+            apply_hyphen_mode(
+                "model-name-flash [0.08x] 【限时-活动】", "remove"
+            ),
+            "modelnameflash [0.08x] 【限时-活动】",
+        )
+        self.assertEqual(
+            apply_hyphen_mode("model-name-flash [0.08x]", "space"),
+            "model name flash [0.08x]",
+        )
+        self.assertEqual(apply_hyphen_mode("  [0.5x]  ", "remove"), "[0.5x]")
+        self.assertEqual(
+            apply_hyphen_mode("model-name - flash", "space"),
+            "model name flash",
+        )
+
+    def test_normalize_model_name_with_hyphen_mode(self) -> None:
+        self.assertEqual(
+            normalize_model_name(
+                "provider/model-name-flash", hyphen_mode="remove"
+            ),
+            "modelnameflash",
+        )
+        self.assertEqual(
+            normalize_model_name(
+                "provider/model-name-flash [0.08x]", hyphen_mode="space"
+            ),
+            "model name flash [0.08x]",
+        )
+        self.assertEqual(
+            normalize_model_name(
+                "provider/model-name-flash [0.08x]",
+                strip_bracket_suffix=True,
+                hyphen_mode="remove",
+            ),
+            "modelnameflash",
+        )
+        self.assertEqual(
+            normalize_model_name(
+                "provider/model-name:tag",
+                strip_tag_suffix=True,
+                hyphen_mode="remove",
+            ),
+            "modelname",
+        )
+
+    def test_render_footer_custom_connector(self) -> None:
+        self.assertEqual(
+            render_footer(
+                "模型: {model}",
+                model="model-name",
+                raw_model="provider/model-name",
+                reasoning_effort="high",
+                effort_connector=" / ",
+            ),
+            "\n\n模型: model-name / high",
+        )
+        self.assertEqual(
+            render_footer(
+                "模型: {model}",
+                model="model-name",
+                raw_model="provider/model-name",
+                reasoning_effort="high",
+                effort_connector="",
+            ),
+            "\n\n模型: model-namehigh",
+        )
+        self.assertEqual(
+            render_footer(
+                "模型: {model}",
+                model="x",
+                raw_model="x",
+                reasoning_effort="high",
+                effort_connector=None,
+            ),
+            "\n\n模型: x·high",
+        )
+
+    def test_render_footer_effort_placeholders(self) -> None:
+        self.assertEqual(
+            render_footer(
+                "模型: {model}{reasoning_effort_part}",
+                model="x",
+                raw_model="raw-x",
+                reasoning_effort="high",
+                effort_connector=" - ",
+            ),
+            "\n\n模型: x - high",
+        )
+        self.assertEqual(
+            render_footer(
+                "模型: {model}{effort_connector}{reasoning_effort}",
+                model="x",
+                raw_model="raw-x",
+                reasoning_effort="high",
+                effort_connector=" - ",
+            ),
+            "\n\n模型: x - high",
+        )
+        # A hardcoded connector in the template wins over the config switch.
+        self.assertEqual(
+            render_footer(
+                "模型: {model} - {reasoning_effort}",
+                model="x",
+                raw_model="raw-x",
+                reasoning_effort="high",
+                effort_connector="·",
+            ),
+            "\n\n模型: x - high",
+        )
+
+    def test_render_footer_no_effort_cleans_wrappers(self) -> None:
+        cases = [
+            "模型: {model} ({reasoning_effort})",
+            "模型: {model} [{reasoning_effort_part}]",
+            "模型: {model} 【{effort_connector}{reasoning_effort}】",
+            "模型: {model}{effort_connector}{reasoning_effort}",
+        ]
+        for template in cases:
+            with self.subTest(template=template):
+                self.assertEqual(
+                    render_footer(template, model="x", raw_model="raw-x"),
+                    "\n\n模型: x",
+                )
+
 
 class TestModelFooterPlugin(PluginTestCase):
     def _import_plugin(self):
@@ -650,6 +798,160 @@ class TestModelFooterPlugin(PluginTestCase):
 
         asyncio.run(plugin.on_decorating_result(event))
         self.assertEqual(result.chain[-1].text, "测试回复\n\n模型: model-name")
+
+    def test_hyphen_mode_end_to_end(self) -> None:
+        AstrMessageEvent, Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-name-flash [0.08x]",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"hyphen_mode": "remove", "show_reasoning_effort": False},
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+
+        asyncio.run(plugin.on_decorating_result(event))
+        self.assertEqual(
+            result.chain[-1].text,
+            "正文内容\n\n模型: modelnameflash [0.08x]",
+        )
+
+    def test_custom_connector_end_to_end(self) -> None:
+        AstrMessageEvent, Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-name",
+            provider_config={"custom_extra_body": {"reasoning_effort": "high"}},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"effort_connector": " / "},
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+
+        asyncio.run(plugin.on_decorating_result(event))
+        self.assertEqual(
+            result.chain[-1].text,
+            "正文内容\n\n模型: model-name / high",
+        )
+
+    def test_preserved_suffix_not_rewritten_by_hyphen_mode(self) -> None:
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-flash [限时-免费]",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={
+                "preserve_configured_suffix": True,
+                "hyphen_mode": "remove",
+                "show_reasoning_effort": False,
+            },
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+        resp = LLMResponse(
+            raw_completion=types.SimpleNamespace(model="model-flash")
+        )
+
+        async def run():
+            await plugin.on_llm_response(event, resp)
+            await plugin.on_decorating_result(event)
+
+        asyncio.run(run())
+        self.assertEqual(
+            result.chain[-1].text,
+            "正文内容\n\n模型: modelflash [限时-免费]",
+        )
+
+    def test_new_commands_registered(self) -> None:
+        from astrbot_plugin_model_footer.main import ModelFooterPlugin
+
+        for name in ("cmd_status", "cmd_hyphen", "cmd_connector"):
+            self.assertTrue(hasattr(ModelFooterPlugin, name), name)
+
+    def test_status_reports_new_options_and_conflict(self) -> None:
+        AstrMessageEvent, _Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-name",
+            provider_config={"custom_extra_body": {"reasoning_effort": "high"}},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={
+                "hyphen_mode": "space",
+                "effort_connector": " - ",
+                "footer_template": "模型: {model} ({reasoning_effort})",
+            },
+        )
+        event = AstrMessageEvent()
+
+        async def collect():
+            return [r async for r in plugin.cmd_status(event)]
+
+        text = asyncio.run(collect())[0].chain[0].text
+        self.assertIn("模型名连字符：space", text)
+        self.assertIn("' - '", text)
+        self.assertIn("模板写死了强度连接符", text)
+        self.assertIn("model name", text)
+
+    def test_connector_command_parses_tail(self) -> None:
+        AstrMessageEvent, _Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        plugin = ModelFooterPlugin(Context(), config={})
+
+        def run_command(text: str, fallback: str = ""):
+            event = AstrMessageEvent()
+            event.message_str = text
+
+            async def collect():
+                return [r async for r in plugin.cmd_connector(event, fallback)]
+
+            return asyncio.run(collect())[0].chain[0].text
+
+        run_command('/modelfooter connector " / "')
+        self.assertEqual(plugin.config["effort_connector"], " / ")
+        run_command("/modelfooter connector none")
+        self.assertEqual(plugin.config["effort_connector"], "")
+        run_command("/modelfooter connector space")
+        self.assertEqual(plugin.config["effort_connector"], " ")
+        usage = run_command("/modelfooter connector")
+        self.assertIn("用法", usage)
+
+    def test_hyphen_command(self) -> None:
+        AstrMessageEvent, _Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        plugin = ModelFooterPlugin(Context(), config={})
+        event = AstrMessageEvent()
+
+        async def collect():
+            return [r async for r in plugin.cmd_hyphen(event, "space")]
+
+        text = asyncio.run(collect())[0].chain[0].text
+        self.assertEqual(plugin.config["hyphen_mode"], "space")
+        self.assertIn("space", text)
 
 
 if __name__ == "__main__":
