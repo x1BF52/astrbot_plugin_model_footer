@@ -96,7 +96,7 @@
 
 **冲突点**：最后一种写法里连接符是模板硬编码的，改 `effort_connector` 不会生效；模板里一旦出现任何强度占位符，插件就按模板位置渲染、不再自动追加，避免重复出现强度。若想让连接符可配置，请改用 `{reasoning_effort_part}` 或 `{effort_connector}{reasoning_effort}`。`/modelfooter status` 会检测这种写法并给出提示。
 
-关闭 `show_reasoning_effort`（或本轮没有强度值）时，所有强度占位符会被清空，仅含占位符的空包装（如 `({reasoning_effort})`、`[{reasoning_effort_part}]`）也会一并清理，不会留下 `模型: model-name ()` 这种残留。
+关闭 `show_reasoning_effort`（或本轮没有强度值）时，所有强度占位符会被清空，仅含占位符的空包装（如 `({reasoning_effort})`、`[{reasoning_effort_part}]`）以及末尾的内联分隔符（如 `模型: {model} - {reasoning_effort}`）也会一并清理，不会留下 `模型: model-name ()` 或 `模型: model-name -` 这种残留。
 
 ## 安装方式
 
@@ -166,8 +166,9 @@ git clone https://github.com/x1BF52/astrbot_plugin_model_footer.git
 ## 注意事项
 
 - 若在 AstrBot 中开启了**流式输出（Streaming）**，AstrBot 的 `on_decorating_result` 钩子无法修改已流式发出的消息片段，这是框架本身的机制限制；插件已显式跳过 `STREAMING_RESULT` / `STREAMING_FINISH`，不会做无效装饰。
-- `hyphen_mode` 只改写显示用的 `{model}`，`{raw_model}` 始终保持原样，方便排查上游返回名。
+- `hyphen_mode` 只改写显示用的 `{model}`，`{raw_model}` 始终保持原样，方便排查上游返回名；末尾 `[...]` / `【...】` 备注也会先分离，不会被改写。极端输入（模型名全由 `-` 组成）在 `remove` / `space` 模式下会保留原名，避免模型名被清空。
 - 如果模板里额外写了说明文字包围强度占位符（如 `(强度: {reasoning_effort})`），关闭强度显示后括号内的文字仍会保留；需要完全消失时请改用 `{reasoning_effort_part}` 且不带额外文字。
+- 消息链以纯文本结尾时按 `blank_line_before_footer` 处理；以非文本组件（如图片）结尾时会追加一个不带前导空行的独立文本组件，避免部分平台出现多余空行。尾随的纯空白文本组件会先被清理。
 
 ## 开发与测试
 

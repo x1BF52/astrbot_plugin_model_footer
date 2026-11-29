@@ -37,7 +37,7 @@ _OFF_VALUES = {"off", "false", "0"}
     PLUGIN_NAME,
     "0x1BF52",
     "在 LLM 回复结束时自动换行附加模型名称，支持来源前缀、连字符、倍率备注与推理强度连接符的自定义显示。",
-    "v1.4.0",
+    "v1.4.1",
     "https://github.com/x1BF52/astrbot_plugin_model_footer",
 )
 class ModelFooterPlugin(Star):
@@ -161,9 +161,15 @@ class ModelFooterPlugin(Star):
     ) -> None:
         if not self._cfg_bool("enabled", True):
             return
+        # Clear per-call metadata before each request so a retry, fallback, or
+        # multi-round tool call never inherits stale values from an earlier call.
+        event.set_extra(_EXTRA_RESPONSE_MODEL, "")
+        event.set_extra(_EXTRA_RESPONSE_EFFORT, "")
         req_model = getattr(req, "model", None)
-        if isinstance(req_model, str) and req_model.strip():
-            event.set_extra(_EXTRA_REQUEST_MODEL, req_model.strip())
+        event.set_extra(
+            _EXTRA_REQUEST_MODEL,
+            req_model.strip() if isinstance(req_model, str) else "",
+        )
 
     @filter.on_llm_response()
     async def on_llm_response(
@@ -224,8 +230,7 @@ class ModelFooterPlugin(Star):
         if (
             self._cfg_bool("preserve_configured_suffix", False)
             and not strip_bracket
-            and "[" not in display_model
-            and "【" not in display_model
+            and not extract_trailing_bracket_suffix(display_model)
         ):
             configured_model = self._get_provider_model_name(provider)
             suffix = extract_trailing_bracket_suffix(configured_model)
@@ -249,11 +254,23 @@ class ModelFooterPlugin(Star):
         if not footer:
             return
 
+        # Trim trailing whitespace-only Plain components so the footer attaches
+        # cleanly without extra blank gaps.
+        while (
+            result.chain
+            and isinstance(result.chain[-1], Plain)
+            and not result.chain[-1].text.strip()
+        ):
+            result.chain.pop()
+        if not result.chain:
+            return
+
         last_comp = result.chain[-1]
-        if isinstance(last_comp, Plain) and last_comp.text.strip():
+        if isinstance(last_comp, Plain):
             last_comp.text = last_comp.text.rstrip() + footer
         else:
-            result.chain.append(Plain(footer))
+            # Non-text tail (e.g. Image) already forms its own visual block.
+            result.chain.append(Plain(footer.lstrip("\n")))
 
         event.set_extra(_EXTRA_APPENDED, True)
 
@@ -270,17 +287,16 @@ class ModelFooterPlugin(Star):
         if normalized in _ON_VALUES:
             self.config[key] = True
             self._save_config_if_supported()
-            yield event.plain_result(on_msg)
-        elif normalized in _OFF_VALUES:
+            return event.plain_result(on_msg)
+        if normalized in _OFF_VALUES:
             self.config[key] = False
             self._save_config_if_supported()
-            yield event.plain_result(off_msg)
-        else:
-            yield event.plain_result(usage)
+            return event.plain_result(off_msg)
+        return event.plain_result(usage)
 
     @staticmethod
     def _extract_command_tail(event: AstrMessageEvent, fallback: str) -> str:
-        """Get the raw text after ``/modelfooter connector`` (keeps spaces)."""
+        """Get the raw text after ``/modelfooter connector`` (keeps quoted spaces)."""
         getter = getattr(event, "get_message_str", None)
         raw = ""
         if callable(getter):
@@ -296,8 +312,8 @@ class ModelFooterPlugin(Star):
             flags=re.IGNORECASE | re.DOTALL,
         )
         if match is None:
-            return fallback
-        return match.group(1).strip("\r\n").lstrip()
+            return (fallback or "").strip()
+        return match.group(1).strip()
 
     @filter.command_group("modelfooter")
     def modelfooter(self) -> None:
@@ -392,7 +408,7 @@ class ModelFooterPlugin(Star):
                 "- 注意：当前模板只有 {effort_connector} 而没有强度占位符，"
                 "强度值不会显示；请补上 {reasoning_effort} 或改用 {reasoning_effort_part}"
             )
-        if source == "auto":
+        if source == "auto" and not preserve_suffix and not strip_bracket:
             lines.append(
                 "- 提示：auto 模式优先采用上游响应模型名；若上游返回规范化名称，"
                 "配置里的倍率备注需开启「保留配置倍率备注」才会显示"
@@ -403,85 +419,69 @@ class ModelFooterPlugin(Star):
     @modelfooter.command("on")
     async def cmd_enable(self, event: AstrMessageEvent):
         """开启回复尾部模型名称显示"""
-        for reply in self._toggle_config(
-            event,
-            "on",
-            "enabled",
-            "已开启回复尾部模型名称显示。",
-            "已关闭回复尾部模型名称显示。",
-            "用法：/modelfooter on",
-        ):
-            yield reply
+        self.config["enabled"] = True
+        self._save_config_if_supported()
+        yield event.plain_result("已开启回复尾部模型名称显示。")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("off")
     async def cmd_disable(self, event: AstrMessageEvent):
         """关闭回复尾部模型名称显示"""
-        for reply in self._toggle_config(
-            event,
-            "off",
-            "enabled",
-            "已开启回复尾部模型名称显示。",
-            "已关闭回复尾部模型名称显示。",
-            "用法：/modelfooter off",
-        ):
-            yield reply
+        self.config["enabled"] = False
+        self._save_config_if_supported()
+        yield event.plain_result("已关闭回复尾部模型名称显示。")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("strip")
     async def cmd_strip(self, event: AstrMessageEvent, mode: str = ""):
         """设置是否去除来源前缀：/modelfooter strip on|off"""
-        for reply in self._toggle_config(
+        yield self._toggle_config(
             event,
             mode,
             "strip_source_prefix",
             "已开启去除来源前缀（仅显示模型名）。",
             "已关闭去除来源前缀（显示完整原始模型名）。",
             "用法：/modelfooter strip on 或 /modelfooter strip off",
-        ):
-            yield reply
+        )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("effort")
     async def cmd_effort(self, event: AstrMessageEvent, mode: str = ""):
         """设置是否显示推理强度：/modelfooter effort on|off"""
-        for reply in self._toggle_config(
+        yield self._toggle_config(
             event,
             mode,
             "show_reasoning_effort",
             "已开启推理强度显示。",
             "已关闭推理强度显示。",
             "用法：/modelfooter effort on 或 /modelfooter effort off",
-        ):
-            yield reply
+        )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("bracket")
     async def cmd_bracket(self, event: AstrMessageEvent, mode: str = ""):
         """设置是否去除方括号倍率/备注后缀：/modelfooter bracket on|off"""
-        for reply in self._toggle_config(
+        yield self._toggle_config(
             event,
             mode,
             "strip_bracket_suffix",
             "已开启去除方括号倍率/备注后缀。",
             "已关闭去除方括号倍率/备注后缀（保留原标注）。",
             "用法：/modelfooter bracket on 或 /modelfooter bracket off",
-        ):
-            yield reply
+        )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("suffix")
     async def cmd_suffix(self, event: AstrMessageEvent, mode: str = ""):
         """设置是否保留配置名中的倍率备注：/modelfooter suffix on|off"""
-        for reply in self._toggle_config(
+        yield self._toggle_config(
             event,
             mode,
             "preserve_configured_suffix",
             "已开启保留配置倍率备注（上游响应名不含备注时自动补回）。",
             "已关闭保留配置倍率备注（沿用上游响应名）。",
             "用法：/modelfooter suffix on 或 /modelfooter suffix off",
-        ):
-            yield reply
+        )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("hyphen")

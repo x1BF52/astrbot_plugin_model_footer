@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.4.1
+
+- 修复 `strip_tag_suffix=True` 与 `strip_bracket_suffix=False` 同时生效时，冒号截断会连带删除末尾 `[...]` / `【...】` 备注的问题；统一抽取 `_split_trailing_bracket_suffix()`，先分离备注再处理主体。
+- 修复 `/modelfooter connector " / " ` 引号后带有尾随空格时外层引号剥离失效的问题。
+- 优化 `render_footer()`：改为单次正则替换占位符（防止变量值触发二次替换）；无推理强度时同时清理内联分隔符尾巴（如 `模型: {model} - {reasoning_effort}`、`模型: {model} - {effort_connector}{reasoning_effort}` → `模型: model-name`）。
+- 优化 `on_llm_request()`：每次发起新请求前清空上轮响应缓存，避免重试、回退或多轮工具调用时混入上一轮的模型名或推理强度。
+- 优化 `cmd_status()`：仅在 `auto` 模式且未开启「保留配置倍率备注」/「去除方括号后缀」时显示补回提示，避免与已开启的状态矛盾。
+- 修复全连字符模型名在 `hyphen_mode="remove"` 下被清空的问题，保留原名兜底。
+- 优化消息链尾部追加逻辑：清理尾随纯空白 `Plain` 组件；非文本组件（如图片）结尾时不再附加多余前导空行。
+- 精简 `_toggle_config()` 与 `on`/`off` 命令实现，`preserve_configured_suffix` 改用 `extract_trailing_bracket_suffix()` 一致判断。
+
 ## v1.4.0
 
 - 新增 `hyphen_mode`（`keep` / `remove` / `space`，默认 `keep`）：控制模型名主体中连字符 `-` 的显示，可原样保留、直接删除或替换为空格。实现上先分离末尾 `[...]` / `【...】` 备注，只改写主体，因此备注内的连字符、`preserve_configured_suffix` 补回的备注以及 `{raw_model}` 都不受影响。新增指令 `/modelfooter hyphen keep|remove|space`。

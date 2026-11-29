@@ -23,6 +23,15 @@ _EFFORT_WRAPPER_RE = re.compile(
     r"|\[\s*(?:" + _PH + r"\s*)+\]"
     r"|【\s*(?:" + _PH + r"\s*)+】)"
 )
+# Matches a dangling inline separator immediately before one or more effort
+# placeholders, e.g. "模型: {model} - {effort_connector}{reasoning_effort}" ->
+# "模型: {model}" when effort is empty.
+_EFFORT_INLINE_SEP_RE = re.compile(
+    r"\s*[-–—|/·•]+\s*(?:" + _PH + r"\s*)*" + _PH + r"(?=\s|$)"
+)
+_PLACEHOLDER_RE = re.compile(
+    r"\{(?:model|raw_model|reasoning_effort|reasoning_effort_part|effort_connector)\}"
+)
 
 
 def _clean_non_empty_str(value: Any) -> str:
@@ -188,18 +197,25 @@ def _split_top_level_slashes(text: str) -> list[str]:
     return parts
 
 
+def _split_trailing_bracket_suffix(text: str) -> tuple[str, str]:
+    """Split a model name into ``(body, trailing_bracket_suffix)``."""
+    name = _clean_non_empty_str(text)
+    if not name:
+        return "", ""
+    match = _TRAILING_BRACKET_RE.search(name)
+    if not match:
+        return name, ""
+    suffix = match.group(0).strip()
+    body = name[: match.start()].rstrip()
+    return body, suffix
+
+
 def extract_trailing_bracket_suffix(text: str) -> str:
     """Return trailing ``[...]`` / ``【...】`` remarks from a model name.
 
     Example: ``"model-name [0.5x] 【限时】"`` -> ``"[0.5x] 【限时】"``.
     """
-    name = _clean_non_empty_str(text)
-    if not name:
-        return ""
-    match = _TRAILING_BRACKET_RE.search(name)
-    if not match:
-        return ""
-    return match.group(0).strip()
+    return _split_trailing_bracket_suffix(text)[1]
 
 
 HYPHEN_MODES = ("keep", "remove", "space")
@@ -247,16 +263,19 @@ def apply_hyphen_mode(model: str, mode: str = "keep") -> str:
     if not name or normalized == "keep":
         return name
 
-    suffix = extract_trailing_bracket_suffix(name)
-    body = name[: len(name) - len(suffix)].rstrip() if suffix else name
+    orig_body, suffix = _split_trailing_bracket_suffix(name)
+    body = orig_body
     if normalized == "remove":
         body = body.replace("-", "")
     else:  # "space"
         body = re.sub(r"\s*-\s*", " ", body)
         body = re.sub(r"\s{2,}", " ", body)
     result = body.strip()
+    if orig_body and not result:
+        # Never wipe out a model name consisting solely of hyphens.
+        result = orig_body
     if suffix:
-        result = f"{result} {suffix}" if result else suffix
+        return f"{result} {suffix}" if result else suffix
     return result
 
 
@@ -297,19 +316,24 @@ def normalize_model_name(
             return ""
         name = parts[-1]
 
-    if strip_bracket_suffix:
-        cleaned = _TRAILING_BRACKET_RE.sub("", name).strip()
-        if cleaned:
-            name = cleaned
+    body, suffix = _split_trailing_bracket_suffix(name)
 
-    if strip_tag_suffix:
+    if strip_bracket_suffix and body:
+        suffix = ""
+
+    if strip_tag_suffix and body:
         # Only cut at a colon outside bracket remarks, otherwise a colon inside
         # "[note: x]" would truncate the remark itself.
-        idx = _scan_top_level(name, ":")
+        idx = _scan_top_level(body, ":")
         if idx > 0:
-            base_name = name[:idx].strip()
+            base_name = body[:idx].strip()
             if base_name:
-                name = base_name
+                body = base_name
+
+    if suffix:
+        name = f"{body} {suffix}" if body else suffix
+    else:
+        name = body
 
     return apply_hyphen_mode(name, hyphen_mode)
 
@@ -359,25 +383,28 @@ def render_footer(
     )
 
     if effort_text:
-        rendered = (
-            resolved.replace(_EFFORT_PART_PLACEHOLDER, effort_part)
-            .replace(_EFFORT_CONNECTOR_PLACEHOLDER, connector)
-            .replace(_EFFORT_PLACEHOLDER, effort_text)
-            .replace(_EFFORT_MODEL_PLACEHOLDER, model)
-            .replace(_EFFORT_RAW_PLACEHOLDER, raw_model)
-        )
+        values = {
+            _EFFORT_MODEL_PLACEHOLDER: model,
+            _EFFORT_RAW_PLACEHOLDER: raw_model,
+            _EFFORT_PLACEHOLDER: effort_text,
+            _EFFORT_CONNECTOR_PLACEHOLDER: connector,
+            _EFFORT_PART_PLACEHOLDER: effort_part,
+        }
+        rendered = _PLACEHOLDER_RE.sub(lambda m: values[m.group(0)], resolved)
         if not has_explicit_effort:
             rendered = f"{rendered}{effort_part}"
     else:
-        # Avoid leftovers such as "模型: x ()" when effort is hidden.
+        # Avoid leftovers such as "模型: x ()" or "模型: x -" when effort is hidden.
         cleaned = _EFFORT_WRAPPER_RE.sub("", resolved)
-        rendered = (
-            cleaned.replace(_EFFORT_PART_PLACEHOLDER, "")
-            .replace(_EFFORT_CONNECTOR_PLACEHOLDER, "")
-            .replace(_EFFORT_PLACEHOLDER, "")
-            .replace(_EFFORT_MODEL_PLACEHOLDER, model)
-            .replace(_EFFORT_RAW_PLACEHOLDER, raw_model)
-        )
+        cleaned = _EFFORT_INLINE_SEP_RE.sub("", cleaned)
+        values = {
+            _EFFORT_MODEL_PLACEHOLDER: model,
+            _EFFORT_RAW_PLACEHOLDER: raw_model,
+            _EFFORT_PLACEHOLDER: "",
+            _EFFORT_CONNECTOR_PLACEHOLDER: "",
+            _EFFORT_PART_PLACEHOLDER: "",
+        }
+        rendered = _PLACEHOLDER_RE.sub(lambda m: values[m.group(0)], cleaned)
 
     body = rendered.lstrip("\n").rstrip()
     if not body.strip():

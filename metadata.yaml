@@ -2,7 +2,7 @@ name: astrbot_plugin_model_footer
 display_name: 回复模型名称显示 (Model Footer)
 desc: 在 LLM 回复结束时自动换行附加当前回复使用的模型名称，支持来源前缀、连字符、倍率备注、推理强度及其连接符的自定义显示。
 short_desc: 回复末尾另起一行显示模型名与推理强度，可自定义连字符显示、倍率备注与强度连接符。
-version: v1.4.0
+version: v1.4.1
 author: "0x1BF52"
 repo: https://github.com/x1BF52/astrbot_plugin_model_footer
 astrbot_version: ">=4.5.7,<5"

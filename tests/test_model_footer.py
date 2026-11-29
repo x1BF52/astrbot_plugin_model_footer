@@ -574,6 +574,80 @@ class TestModelNameUtils(unittest.TestCase):
                     "\n\n模型: x",
                 )
 
+    def test_render_footer_no_effort_cleans_inline_separator(self) -> None:
+        cases = [
+            "模型: {model} - {reasoning_effort}",
+            "模型: {model} | {reasoning_effort}",
+            "模型: {model} · {reasoning_effort_part}",
+            "模型: {model}/{reasoning_effort}",
+            "模型: {model} – {reasoning_effort}",
+            "模型: {model} - {effort_connector}{reasoning_effort}",
+            "模型: {model} - {effort_connector} {reasoning_effort}",
+        ]
+        for template in cases:
+            with self.subTest(template=template):
+                self.assertEqual(
+                    render_footer(template, model="x", raw_model="raw-x"),
+                    "\n\n模型: x",
+                )
+        # Separators are preserved when an effort value exists.
+        self.assertEqual(
+            render_footer(
+                "模型: {model} - {reasoning_effort}",
+                model="x",
+                raw_model="raw-x",
+                reasoning_effort="high",
+            ),
+            "\n\n模型: x - high",
+        )
+
+    def test_render_footer_replaces_placeholders_once(self) -> None:
+        # A model name containing a placeholder token must not be re-expanded.
+        self.assertEqual(
+            render_footer(
+                "{model}:{raw_model}",
+                model="x{raw_model}",
+                raw_model="raw",
+            ),
+            "\n\nx{raw_model}:raw",
+        )
+
+    def test_tag_suffix_preserves_trailing_remark(self) -> None:
+        self.assertEqual(
+            normalize_model_name(
+                "provider/model:tag [0.08x]",
+                strip_tag_suffix=True,
+                strip_bracket_suffix=False,
+            ),
+            "model [0.08x]",
+        )
+        self.assertEqual(
+            normalize_model_name(
+                "provider/model:tag [0.08x] 【限时】",
+                strip_tag_suffix=True,
+                strip_bracket_suffix=False,
+                hyphen_mode="remove",
+            ),
+            "model [0.08x] 【限时】",
+        )
+        self.assertEqual(
+            normalize_model_name(
+                "provider/model:tag [0.08x]",
+                strip_tag_suffix=True,
+                strip_bracket_suffix=True,
+            ),
+            "model",
+        )
+
+    def test_hyphen_mode_all_hyphens_fallback(self) -> None:
+        for mode in ("remove", "space"):
+            with self.subTest(mode=mode):
+                self.assertEqual(apply_hyphen_mode("---", mode), "---")
+        self.assertEqual(
+            apply_hyphen_mode("--- [0.5x]", "remove"),
+            "--- [0.5x]",
+        )
+
 
 class TestModelFooterPlugin(PluginTestCase):
     def _import_plugin(self):
@@ -952,6 +1026,163 @@ class TestModelFooterPlugin(PluginTestCase):
         text = asyncio.run(collect())[0].chain[0].text
         self.assertEqual(plugin.config["hyphen_mode"], "space")
         self.assertIn("space", text)
+
+    def test_connector_command_trailing_space_after_quote(self) -> None:
+        AstrMessageEvent, _Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        plugin = ModelFooterPlugin(Context(), config={})
+        event = AstrMessageEvent()
+        event.message_str = '/modelfooter connector " / "   '
+
+        async def collect():
+            return [r async for r in plugin.cmd_connector(event)]
+
+        asyncio.run(collect())
+        self.assertEqual(plugin.config["effort_connector"], " / ")
+
+    def test_toggle_commands_return_single_reply(self) -> None:
+        AstrMessageEvent, _Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        plugin = ModelFooterPlugin(Context(), config={})
+        event = AstrMessageEvent()
+
+        async def collect(agen):
+            return [r async for r in agen]
+
+        replies = asyncio.run(collect(plugin.cmd_strip(event, "on")))
+        self.assertEqual(len(replies), 1)
+        self.assertIs(plugin.config["strip_source_prefix"], True)
+        replies = asyncio.run(collect(plugin.cmd_effort(event, "off")))
+        self.assertEqual(len(replies), 1)
+        self.assertIs(plugin.config["show_reasoning_effort"], False)
+        replies = asyncio.run(collect(plugin.cmd_disable(event)))
+        self.assertEqual(len(replies), 1)
+        self.assertIs(plugin.config["enabled"], False)
+        replies = asyncio.run(collect(plugin.cmd_enable(event)))
+        self.assertEqual(len(replies), 1)
+        self.assertIs(plugin.config["enabled"], True)
+
+    def test_tag_suffix_preserves_remark_end_to_end(self) -> None:
+        AstrMessageEvent, Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model:tag [0.08x]",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"strip_tag_suffix": True, "show_reasoning_effort": False},
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+
+        asyncio.run(plugin.on_decorating_result(event))
+        self.assertEqual(
+            result.chain[-1].text,
+            "正文内容\n\n模型: model [0.08x]",
+        )
+
+    def test_whitespace_plain_tail_is_trimmed(self) -> None:
+        AstrMessageEvent, Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-name",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"show_reasoning_effort": False},
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容"), Plain("   "), Plain("\n")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+
+        asyncio.run(plugin.on_decorating_result(event))
+        self.assertEqual(len(result.chain), 1)
+        self.assertEqual(
+            result.chain[-1].text,
+            "正文内容\n\n模型: model-name",
+        )
+
+    def test_non_text_tail_has_no_leading_newline(self) -> None:
+        AstrMessageEvent, Plain, _LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-name",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"show_reasoning_effort": False},
+        )
+        result = types.SimpleNamespace(
+            chain=[object()],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+
+        asyncio.run(plugin.on_decorating_result(event))
+        self.assertEqual(len(result.chain), 2)
+        self.assertIsInstance(result.chain[-1], Plain)
+        self.assertEqual(result.chain[-1].text, "模型: model-name")
+
+    def test_on_llm_request_clears_stale_response_metadata(self) -> None:
+        from astrbot.api.provider import ProviderRequest
+
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/fallback-model",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(Context(provider=provider), config={})
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+
+        async def run():
+            await plugin.on_llm_request(
+                event, ProviderRequest(model="first-model")
+            )
+            await plugin.on_llm_response(
+                event,
+                LLMResponse(
+                    raw_completion=types.SimpleNamespace(
+                        model="first-model",
+                        reasoning=types.SimpleNamespace(effort="high"),
+                    )
+                ),
+            )
+            # Second LLM call on the same event without effort in response.
+            await plugin.on_llm_request(
+                event, ProviderRequest(model="second-model")
+            )
+            await plugin.on_llm_response(
+                event,
+                LLMResponse(
+                    raw_completion=types.SimpleNamespace(model="second-model")
+                ),
+            )
+            await plugin.on_decorating_result(event)
+
+        asyncio.run(run())
+        self.assertEqual(
+            result.chain[-1].text,
+            "正文内容\n\n模型: second-model",
+        )
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@
     "type": "bool",
     "description": "去除冒号后的模型标签后缀",
     "default": false,
-    "hint": "关闭时保留如 model:tag 中的标签；开启后会去除括号外最后一个冒号及之后内容，不会误伤 [备注: xxx] 里的冒号"
+    "hint": "关闭时保留如 model:tag 中的标签；开启后会去除括号外最后一个冒号及之后内容，不会误伤 [备注: xxx] 里的冒号，也不会连带删除末尾 [...] / 【...】 备注"
   },
   "strip_bracket_suffix": {
     "type": "bool",
@@ -66,7 +66,7 @@
     "type": "string",
     "description": "尾部显示模板",
     "default": "模型: {model}",
-    "hint": "支持 {model}（处理后的模型名）、{raw_model}（采用的原始模型名）、{reasoning_effort}（强度值）、{effort_connector}（连接符）、{reasoning_effort_part}（连接符+强度，如 ·high）。模板未写任何强度占位符且开启强度显示时，会自动在末尾追加 {reasoning_effort_part}；写了占位符则以模板位置为准，不再追加。插件会保证另起一行，无需手写换行"
+    "hint": "支持 {model}（处理后的模型名）、{raw_model}（采用的原始模型名）、{reasoning_effort}（强度值）、{effort_connector}（连接符）、{reasoning_effort_part}（连接符+强度，如 ·high）。模板未写任何强度占位符且开启强度显示时，会自动在末尾追加 {reasoning_effort_part}；写了占位符则以模板位置为准，不再追加；无强度时会自动清理空括号与末尾内联分隔符。插件会保证另起一行，无需手写换行"
   },
   "model_source": {
     "type": "string",
