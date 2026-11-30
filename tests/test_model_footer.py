@@ -1339,6 +1339,149 @@ class TestModelFooterPlugin(PluginTestCase):
         self.assertIn("显示倍率/备注后缀：开启", text)
         self.assertIn("模型: gpt-4o [0.5x]", text)
 
+    def test_tool_loop_skips_intermediate_and_decorates_final_with_response_model(self) -> None:
+        from astrbot.api.provider import ProviderRequest
+
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "local_wb/hy4flash [0.03x]",
+            provider_config={"custom_extra_body": {"reasoning_effort": "high"}},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"hyphen_mode": "space", "show_bracket_suffix": False},
+        )
+        intermediate_result = types.SimpleNamespace(
+            chain=[Plain("我先搜一下再答。")],
+            is_llm_result=lambda: True,
+        )
+        final_result = types.SimpleNamespace(
+            chain=[Plain("这是核准后的最终回答。")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=intermediate_result)
+
+        async def run():
+            await plugin.on_llm_request(
+                event, ProviderRequest(model="hy4flash [0.03x]")
+            )
+            # Intermediate tool-call step arrives before on_llm_response.
+            await plugin.on_decorating_result(event)
+            self.assertEqual(intermediate_result.chain[-1].text, "我先搜一下再答。")
+
+            # Final step triggers on_llm_response before decorating the final result.
+            await plugin.on_llm_response(
+                event,
+                LLMResponse(
+                    raw_completion=types.SimpleNamespace(model="hy4-flash")
+                ),
+            )
+            event._result = final_result
+            await plugin.on_decorating_result(event)
+
+        asyncio.run(run())
+        self.assertEqual(
+            final_result.chain[-1].text,
+            "这是核准后的最终回答。\n\n模型: hy4 flash·high",
+        )
+
+    def test_does_not_mutate_shared_result_chain_or_plain_in_place(self) -> None:
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-name",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"show_reasoning_effort": False},
+        )
+        original_plain = Plain("原始正文")
+        shared_chain = [original_plain]
+        result = types.SimpleNamespace(
+            chain=shared_chain,
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+        resp = LLMResponse(
+            raw_completion=types.SimpleNamespace(model="model-name")
+        )
+
+        async def run():
+            await plugin.on_llm_response(event, resp)
+            await plugin.on_decorating_result(event)
+
+        asyncio.run(run())
+        self.assertEqual(result.chain[-1].text, "原始正文\n\n模型: model-name")
+        # Shared list and original Plain must remain untouched so conversation
+        # history / LLMResponse.completion_text is never polluted.
+        self.assertIsNot(result.chain, shared_chain)
+        self.assertEqual(original_plain.text, "原始正文")
+        self.assertEqual(len(shared_chain), 1)
+        self.assertEqual(shared_chain[0].text, "原始正文")
+
+    def test_trailing_duplicate_footer_is_not_appended_twice(self) -> None:
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/model-name",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"show_reasoning_effort": False},
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("正文内容\n\n模型: model-name")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+        resp = LLMResponse(
+            raw_completion=types.SimpleNamespace(model="model-name")
+        )
+
+        async def run():
+            await plugin.on_llm_response(event, resp)
+            await plugin.on_decorating_result(event)
+
+        asyncio.run(run())
+        self.assertEqual(result.chain[-1].text, "正文内容\n\n模型: model-name")
+
+    def test_on_llm_response_without_raw_completion_still_decorates_final(self) -> None:
+        from astrbot.api.provider import ProviderRequest
+
+        AstrMessageEvent, Plain, LLMResponse, Context, ModelFooterPlugin = (
+            self._import_plugin()
+        )
+        provider = types.SimpleNamespace(
+            get_model=lambda: "provider/fallback-model",
+            provider_config={},
+        )
+        plugin = ModelFooterPlugin(
+            Context(provider=provider),
+            config={"show_reasoning_effort": False},
+        )
+        result = types.SimpleNamespace(
+            chain=[Plain("最终回答")],
+            is_llm_result=lambda: True,
+        )
+        event = AstrMessageEvent(result=result)
+
+        async def run():
+            await plugin.on_llm_request(event, ProviderRequest(model=""))
+            await plugin.on_llm_response(event, LLMResponse(raw_completion=None))
+            await plugin.on_decorating_result(event)
+
+        asyncio.run(run())
+        self.assertEqual(
+            result.chain[-1].text,
+            "最终回答\n\n模型: fallback-model",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

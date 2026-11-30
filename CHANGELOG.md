@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.5.1
+
+- 修复多轮工具调用场景下尾部模型名泄漏进对话历史的问题：`on_decorating_result` 改为浅拷贝 `result.chain` 并创建新的 `Plain` 组件替换末尾文本，不再原地修改共享的 `Plain` 对象或消息链列表，彻底避免污染 `LLMResponse.completion_text` 与数据库历史记录（防止模型自我模仿输出重复签名）。
+- 优化多轮工具调用装饰时机：以 `on_llm_request` / `on_llm_response` 为界，自动跳过工具调用前的中间过渡回复，仅在最终正式回复追加模型名，同时避免首轮因未收到上游响应而回退到请求名导致的模型名/连字符格式不一致。
+- 将防重复装饰标记改为绑定在每次产生的 `result` 对象自身，不再因同事件多次产出结果而跳过后续最终回复；并增加尾部防重复兜底检查。
+
 ## v1.5.0
 
 - 将原有的 `strip_bracket_suffix` 与 `preserve_configured_suffix` 两个互相容易混淆的开关合并为单一正向开关 `show_bracket_suffix`（默认开启）：开启时保留末尾 `[...]` / `【...】` 倍率/备注，上游响应未返回备注时自动从提供商配置补回；关闭时统一隐藏。保留对旧配置键 `strip_bracket_suffix` 的兼容回退。

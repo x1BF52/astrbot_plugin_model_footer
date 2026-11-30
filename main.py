@@ -27,7 +27,9 @@ PLUGIN_NAME = "astrbot_plugin_model_footer"
 _EXTRA_RESPONSE_MODEL = "_model_footer_response_model"
 _EXTRA_REQUEST_MODEL = "_model_footer_request_model"
 _EXTRA_RESPONSE_EFFORT = "_model_footer_response_effort"
-_EXTRA_APPENDED = "_model_footer_appended"
+_EXTRA_LLM_REQUESTED = "_model_footer_llm_requested"
+_EXTRA_LLM_RESPONDED = "_model_footer_llm_responded"
+_RESULT_APPENDED_ATTR = "_model_footer_appended"
 
 _STREAMING_CONTENT_TYPES = {"STREAMING_RESULT", "STREAMING_FINISH"}
 _ON_VALUES = {"on", "true", "1"}
@@ -38,7 +40,7 @@ _OFF_VALUES = {"off", "false", "0"}
     PLUGIN_NAME,
     "0x1BF52",
     "在 LLM 回复结束时自动换行附加模型名称，支持来源前缀、连字符、倍率备注与推理强度连接符的自定义显示。",
-    "v1.5.0",
+    "v1.5.1",
     "https://github.com/x1BF52/astrbot_plugin_model_footer",
 )
 class ModelFooterPlugin(Star):
@@ -199,6 +201,17 @@ class ModelFooterPlugin(Star):
         content_type = getattr(result, "result_content_type", None)
         return getattr(content_type, "name", "") in _STREAMING_CONTENT_TYPES
 
+    @staticmethod
+    def _is_result_decorated(result: Any) -> bool:
+        return bool(getattr(result, _RESULT_APPENDED_ATTR, False))
+
+    @staticmethod
+    def _mark_result_decorated(result: Any) -> None:
+        try:
+            setattr(result, _RESULT_APPENDED_ATTR, True)
+        except (AttributeError, TypeError):
+            pass
+
     @filter.on_llm_request()
     async def on_llm_request(
         self, event: AstrMessageEvent, req: ProviderRequest
@@ -209,6 +222,8 @@ class ModelFooterPlugin(Star):
         # multi-round tool call never inherits stale values from an earlier call.
         event.set_extra(_EXTRA_RESPONSE_MODEL, "")
         event.set_extra(_EXTRA_RESPONSE_EFFORT, "")
+        event.set_extra(_EXTRA_LLM_REQUESTED, True)
+        event.set_extra(_EXTRA_LLM_RESPONDED, False)
         req_model = getattr(req, "model", None)
         event.set_extra(
             _EXTRA_REQUEST_MODEL,
@@ -221,6 +236,7 @@ class ModelFooterPlugin(Star):
     ) -> None:
         if not self._cfg_bool("enabled", True):
             return
+        event.set_extra(_EXTRA_LLM_RESPONDED, True)
         raw_completion = getattr(resp, "raw_completion", None)
         raw_model = extract_model_from_raw_completion(raw_completion)
         if raw_model:
@@ -234,11 +250,11 @@ class ModelFooterPlugin(Star):
     async def on_decorating_result(self, event: AstrMessageEvent) -> None:
         if not self._cfg_bool("enabled", True):
             return
-        if event.get_extra(_EXTRA_APPENDED):
-            return
 
         result = event.get_result()
         if result is None or not result.chain:
+            return
+        if self._is_result_decorated(result):
             return
 
         # Streaming output has already been sent; decorating it is a no-op and
@@ -250,6 +266,15 @@ class ModelFooterPlugin(Star):
             is_llm_fn = getattr(result, "is_llm_result", None)
             if callable(is_llm_fn) and not is_llm_fn():
                 return
+
+        # In AstrBot's multi-step tool loop, on_llm_request fires once at the
+        # start, while on_llm_response only fires (via on_agent_done) right
+        # before the final answer. Skip intermediate pre-tool messages so only
+        # the final answer carries the footer (with the real upstream model).
+        if event.get_extra(_EXTRA_LLM_REQUESTED) and not event.get_extra(
+            _EXTRA_LLM_RESPONDED
+        ):
+            return
 
         # Resolve the provider once per decoration to avoid repeated lookups.
         provider = self._get_using_provider(event)
@@ -292,25 +317,34 @@ class ModelFooterPlugin(Star):
         if not footer:
             return
 
-        # Trim trailing whitespace-only Plain components so the footer attaches
-        # cleanly without extra blank gaps.
+        # Never mutate result.chain or its Plain components in-place: AstrBot's
+        # run_agent shares llm_resp.result_chain.chain with MessageEventResult,
+        # and LLMResponse.completion_text reads result_chain dynamically, so
+        # in-place edits would leak the footer into saved conversation history.
+        new_chain = list(result.chain)
         while (
-            result.chain
-            and isinstance(result.chain[-1], Plain)
-            and not result.chain[-1].text.strip()
+            new_chain
+            and isinstance(new_chain[-1], Plain)
+            and not new_chain[-1].text.strip()
         ):
-            result.chain.pop()
-        if not result.chain:
+            new_chain.pop()
+        if not new_chain:
             return
 
-        last_comp = result.chain[-1]
+        footer_body = footer.lstrip("\n")
+        last_comp = new_chain[-1]
         if isinstance(last_comp, Plain):
-            last_comp.text = last_comp.text.rstrip() + footer
+            stripped_tail = last_comp.text.rstrip()
+            if stripped_tail.endswith(footer_body):
+                self._mark_result_decorated(result)
+                return
+            new_chain[-1] = Plain(stripped_tail + footer)
         else:
             # Non-text tail (e.g. Image) already forms its own visual block.
-            result.chain.append(Plain(footer.lstrip("\n")))
+            new_chain.append(Plain(footer_body))
 
-        event.set_extra(_EXTRA_APPENDED, True)
+        result.chain = new_chain
+        self._mark_result_decorated(result)
 
     def _toggle_config(
         self,
