@@ -34,6 +34,11 @@ _RESULT_APPENDED_ATTR = "_model_footer_appended"
 _STREAMING_CONTENT_TYPES = {"STREAMING_RESULT", "STREAMING_FINISH"}
 _ON_VALUES = {"on", "true", "1"}
 _OFF_VALUES = {"off", "false", "0"}
+_HYPHEN_LABELS = {
+    "keep": "保留原样",
+    "remove": "直接删除",
+    "space": "替换为空格",
+}
 
 
 @register(
@@ -196,6 +201,26 @@ class ModelFooterPlugin(Star):
             return response_effort
         return self._get_provider_reasoning_effort(provider)
 
+    def _format_display_model(self, raw_model: str, provider: Any) -> str:
+        """Normalize ``raw_model`` and optionally restore configured bracket remarks."""
+        if not raw_model:
+            return ""
+        show_bracket = self._should_show_bracket_suffix()
+        display_model = normalize_model_name(
+            raw_model,
+            strip_source_prefix=self._cfg_bool("strip_source_prefix", True),
+            strip_tag_suffix=self._cfg_bool("strip_tag_suffix", False),
+            strip_bracket_suffix=not show_bracket,
+            hyphen_mode=self._cfg_str("hyphen_mode", "keep"),
+        )
+        if not display_model:
+            return ""
+        if show_bracket and not extract_trailing_bracket_suffix(display_model):
+            suffix = self._get_provider_bracket_suffix(provider)
+            if suffix:
+                display_model = f"{display_model} {suffix}"
+        return display_model
+
     @staticmethod
     def _is_streaming_result(result: Any) -> bool:
         content_type = getattr(result, "result_content_type", None)
@@ -262,43 +287,28 @@ class ModelFooterPlugin(Star):
         if self._is_streaming_result(result):
             return
 
-        if self._cfg_bool("only_llm_result", True):
-            is_llm_fn = getattr(result, "is_llm_result", None)
-            if callable(is_llm_fn) and not is_llm_fn():
-                return
+        is_llm_fn = getattr(result, "is_llm_result", None)
+        is_llm_result = not callable(is_llm_fn) or bool(is_llm_fn())
+        if self._cfg_bool("only_llm_result", True) and not is_llm_result:
+            return
 
         # In AstrBot's multi-step tool loop, on_llm_request fires once at the
         # start, while on_llm_response only fires (via on_agent_done) right
-        # before the final answer. Skip intermediate pre-tool messages so only
-        # the final answer carries the footer (with the real upstream model).
-        if event.get_extra(_EXTRA_LLM_REQUESTED) and not event.get_extra(
-            _EXTRA_LLM_RESPONDED
+        # before the final answer. Skip intermediate pre-tool LLM messages so
+        # only the final answer carries the footer (with the real upstream model).
+        if (
+            is_llm_result
+            and event.get_extra(_EXTRA_LLM_REQUESTED)
+            and not event.get_extra(_EXTRA_LLM_RESPONDED)
         ):
             return
 
         # Resolve the provider once per decoration to avoid repeated lookups.
         provider = self._get_using_provider(event)
         raw_model = self._resolve_raw_model_name(event, provider)
-        if not raw_model:
-            return
-
-        show_bracket = self._should_show_bracket_suffix()
-        display_model = normalize_model_name(
-            raw_model,
-            strip_source_prefix=self._cfg_bool("strip_source_prefix", True),
-            strip_tag_suffix=self._cfg_bool("strip_tag_suffix", False),
-            strip_bracket_suffix=not show_bracket,
-            hyphen_mode=self._cfg_str("hyphen_mode", "keep"),
-        )
+        display_model = self._format_display_model(raw_model, provider)
         if not display_model:
             return
-
-        # When upstream returns a normalized model id without remarks, restore
-        # trailing "[0.08x]" / "【限时】" remarks from the provider config.
-        if show_bracket and not extract_trailing_bracket_suffix(display_model):
-            suffix = self._get_provider_bracket_suffix(provider)
-            if suffix:
-                display_model = f"{display_model} {suffix}"
 
         show_effort = self._cfg_bool("show_reasoning_effort", True)
         reasoning_effort = (
@@ -408,25 +418,7 @@ class ModelFooterPlugin(Star):
         connector = self._cfg_str("effort_connector", "·")
 
         raw_model = self._get_provider_model_name(provider)
-        display_model = (
-            normalize_model_name(
-                raw_model,
-                strip_source_prefix=strip_prefix,
-                strip_tag_suffix=strip_tag,
-                strip_bracket_suffix=not show_bracket,
-                hyphen_mode=hyphen_mode,
-            )
-            if raw_model
-            else ""
-        )
-        if (
-            display_model
-            and show_bracket
-            and not extract_trailing_bracket_suffix(display_model)
-        ):
-            suffix = self._get_provider_bracket_suffix(provider)
-            if suffix:
-                display_model = f"{display_model} {suffix}"
+        display_model = self._format_display_model(raw_model, provider)
         provider_effort = self._get_provider_reasoning_effort(provider)
         preview = (
             render_footer(
@@ -441,18 +433,13 @@ class ModelFooterPlugin(Star):
             else "（当前会话未配置模型）"
         )
 
-        hyphen_labels = {
-            "keep": "保留原样",
-            "remove": "直接删除",
-            "space": "替换为空格",
-        }
         lines = [
             "Model Footer 当前状态：",
             f"- 启用状态：{'开启' if enabled else '关闭'}",
             f"- 去除来源前缀：{'开启' if strip_prefix else '关闭'}",
             f"- 去除冒号标签：{'开启' if strip_tag else '关闭'}",
             f"- 显示倍率/备注后缀：{'开启' if show_bracket else '关闭'}",
-            f"- 模型名连字符：{hyphen_mode}（{hyphen_labels[hyphen_mode]}，可选 {' / '.join(HYPHEN_MODES)}）",
+            f"- 模型名连字符：{hyphen_mode}（{_HYPHEN_LABELS[hyphen_mode]}，可选 {' / '.join(HYPHEN_MODES)}）",
             f"- 强度连接符：{connector!r}",
             f"- 显示推理强度：{'开启' if show_effort else '关闭'}",
             f"- 尾部前空一行：{'开启' if blank_line else '关闭'}",
@@ -530,31 +517,29 @@ class ModelFooterPlugin(Star):
             "用法：/modelfooter effort on 或 /modelfooter effort off",
         )
 
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @modelfooter.command("bracket")
-    async def cmd_bracket(self, event: AstrMessageEvent, mode: str = ""):
-        """设置是否显示倍率/备注后缀：/modelfooter bracket on|off"""
-        yield self._toggle_config(
+    def _toggle_bracket_suffix(
+        self, event: AstrMessageEvent, mode: str, cmd_name: str
+    ):
+        return self._toggle_config(
             event,
             mode,
             "show_bracket_suffix",
             "已开启显示倍率/备注后缀（上游未返回时自动从配置补回）。",
             "已关闭显示倍率/备注后缀（统一隐藏末尾方括号备注）。",
-            "用法：/modelfooter bracket on 或 /modelfooter bracket off",
+            f"用法：/modelfooter {cmd_name} on 或 /modelfooter {cmd_name} off",
         )
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @modelfooter.command("bracket")
+    async def cmd_bracket(self, event: AstrMessageEvent, mode: str = ""):
+        """设置是否显示倍率/备注后缀：/modelfooter bracket on|off"""
+        yield self._toggle_bracket_suffix(event, mode, "bracket")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("suffix")
     async def cmd_suffix(self, event: AstrMessageEvent, mode: str = ""):
         """设置是否显示倍率/备注后缀（bracket 的别名）：/modelfooter suffix on|off"""
-        yield self._toggle_config(
-            event,
-            mode,
-            "show_bracket_suffix",
-            "已开启显示倍率/备注后缀（上游未返回时自动从配置补回）。",
-            "已关闭显示倍率/备注后缀（统一隐藏末尾方括号备注）。",
-            "用法：/modelfooter suffix on 或 /modelfooter suffix off",
-        )
+        yield self._toggle_bracket_suffix(event, mode, "suffix")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("hyphen")
@@ -564,18 +549,15 @@ class ModelFooterPlugin(Star):
         if parsed is None:
             yield event.plain_result(
                 "用法：/modelfooter hyphen " + "|".join(HYPHEN_MODES) + "\n"
-                "keep=原样保留连字符；remove=直接删除；space=替换为空格。"
+                "keep=保留原样；remove=直接删除；space=替换为空格。"
                 "末尾 [...] / 【...】 备注不受影响"
             )
             return
         self.config["hyphen_mode"] = parsed
         self._save_config_if_supported()
-        labels = {
-            "keep": "原样保留连字符",
-            "remove": "直接删除连字符",
-            "space": "把连字符替换为空格",
-        }
-        yield event.plain_result(f"已设置模型名连字符显示方式：{parsed}（{labels[parsed]}）。")
+        yield event.plain_result(
+            f"已设置模型名连字符显示方式：{parsed}（{_HYPHEN_LABELS[parsed]}）。"
+        )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @modelfooter.command("connector")

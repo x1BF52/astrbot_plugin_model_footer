@@ -8,9 +8,9 @@ from typing import Any
 # model name, e.g. "model [0.5x] 【限时】".
 _TRAILING_BRACKET_RE = re.compile(r"(?:\s*(?:\[[^\]]*\]|【[^】]*】))+\s*$")
 
-# Placeholders that belong to the reasoning-effort part of the footer.
-_EFFORT_MODEL_PLACEHOLDER = "{model}"
-_EFFORT_RAW_PLACEHOLDER = "{raw_model}"
+# Supported footer template placeholders.
+_MODEL_PLACEHOLDER = "{model}"
+_RAW_MODEL_PLACEHOLDER = "{raw_model}"
 _EFFORT_PLACEHOLDER = "{reasoning_effort}"
 _EFFORT_PART_PLACEHOLDER = "{reasoning_effort_part}"
 _EFFORT_CONNECTOR_PLACEHOLDER = "{effort_connector}"
@@ -251,29 +251,35 @@ def normalize_hyphen_mode(value: Any) -> str:
     return parse_hyphen_mode(value) or "keep"
 
 
+def _apply_hyphen_to_body(body: str, mode: str) -> str:
+    """Rewrite hyphens in a model name body (already separated from remarks)."""
+    normalized = normalize_hyphen_mode(mode)
+    if not body or normalized == "keep":
+        return body
+
+    if normalized == "remove":
+        rewritten = body.replace("-", "")
+    else:  # "space"
+        rewritten = re.sub(r"\s*-\s*", " ", body)
+        rewritten = re.sub(r"\s{2,}", " ", rewritten)
+    result = rewritten.strip()
+    # Never wipe out a model name consisting solely of hyphens.
+    return result or body
+
+
 def apply_hyphen_mode(model: str, mode: str = "keep") -> str:
     """Apply the hyphen display mode to the model name body only.
 
-    Trailing ``[...]`` / ``【...】`` remarks are split off first, so a hyphen
-    inside a remark is never rewritten and ``preserve_configured_suffix`` can
-    safely append an untouched remark later.
+    Trailing ``[...]`` / ``【...】`` remarks are split off first so hyphens
+    inside remarks are never rewritten.
     """
     name = _clean_non_empty_str(model)
     normalized = normalize_hyphen_mode(mode)
     if not name or normalized == "keep":
         return name
 
-    orig_body, suffix = _split_trailing_bracket_suffix(name)
-    body = orig_body
-    if normalized == "remove":
-        body = body.replace("-", "")
-    else:  # "space"
-        body = re.sub(r"\s*-\s*", " ", body)
-        body = re.sub(r"\s{2,}", " ", body)
-    result = body.strip()
-    if orig_body and not result:
-        # Never wipe out a model name consisting solely of hyphens.
-        result = orig_body
+    body, suffix = _split_trailing_bracket_suffix(name)
+    result = _apply_hyphen_to_body(body, normalized)
     if suffix:
         return f"{result} {suffix}" if result else suffix
     return result
@@ -330,12 +336,12 @@ def normalize_model_name(
             if base_name:
                 body = base_name
 
-    if suffix:
-        name = f"{body} {suffix}" if body else suffix
-    else:
-        name = body
+    if body:
+        body = _apply_hyphen_to_body(body, hyphen_mode)
 
-    return apply_hyphen_mode(name, hyphen_mode)
+    if suffix:
+        return f"{body} {suffix}" if body else suffix
+    return body
 
 
 def render_footer(
@@ -384,8 +390,8 @@ def render_footer(
 
     if effort_text:
         values = {
-            _EFFORT_MODEL_PLACEHOLDER: model,
-            _EFFORT_RAW_PLACEHOLDER: raw_model,
+            _MODEL_PLACEHOLDER: model,
+            _RAW_MODEL_PLACEHOLDER: raw_model,
             _EFFORT_PLACEHOLDER: effort_text,
             _EFFORT_CONNECTOR_PLACEHOLDER: connector,
             _EFFORT_PART_PLACEHOLDER: effort_part,
@@ -398,8 +404,8 @@ def render_footer(
         cleaned = _EFFORT_WRAPPER_RE.sub("", resolved)
         cleaned = _EFFORT_INLINE_SEP_RE.sub("", cleaned)
         values = {
-            _EFFORT_MODEL_PLACEHOLDER: model,
-            _EFFORT_RAW_PLACEHOLDER: raw_model,
+            _MODEL_PLACEHOLDER: model,
+            _RAW_MODEL_PLACEHOLDER: raw_model,
             _EFFORT_PLACEHOLDER: "",
             _EFFORT_CONNECTOR_PLACEHOLDER: "",
             _EFFORT_PART_PLACEHOLDER: "",
